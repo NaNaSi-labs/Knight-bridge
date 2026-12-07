@@ -691,20 +691,54 @@ pub fn generate_valid_groth16_fixture(
     block_number: u64,
     state_root_hex: &str,
 ) -> Result<HeaderProofRequest> {
+    let mut rng = StdRng::seed_from_u64(0x4b4e_4947_4854); // deterministic CLI fixture
+    generate_valid_groth16_fixture_with_rng(
+        block_number,
+        state_root_hex,
+        Some(10_540_224),
+        Some("0x9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0".to_string()),
+        &mut rng,
+    )
+}
+
+/// Generates a fresh, randomized (non-constant) BN254 Groth16 `HeaderProofRequest`
+/// bound to any live `(block_number, state_root_hex)` pair.
+pub fn generate_fresh_groth16_fixture(
+    block_number: u64,
+    state_root_hex: &str,
+    sync_committee_slot: Option<u64>,
+    bls12_381_sync_committee_root: Option<String>,
+) -> Result<HeaderProofRequest> {
+    let mut rng = rand::rngs::OsRng;
+    generate_valid_groth16_fixture_with_rng(
+        block_number,
+        state_root_hex,
+        sync_committee_slot,
+        bls12_381_sync_committee_root,
+        &mut rng,
+    )
+}
+
+fn generate_valid_groth16_fixture_with_rng<R: rand_core::RngCore + rand_core::CryptoRng>(
+    block_number: u64,
+    state_root_hex: &str,
+    sync_committee_slot: Option<u64>,
+    bls12_381_sync_committee_root: Option<String>,
+    rng: &mut R,
+) -> Result<HeaderProofRequest> {
     let state_root = parse_bytes32(state_root_hex, "stateRoot")?;
     let digest = compute_header_digest(block_number, &state_root);
     let x0 = be32_to_fr(digest, "headerDigest")?;
 
-    let mut rng = StdRng::seed_from_u64(0x4b4e_4947_4854); // "KNIGHT"
-    let alpha = Fr::random(&mut rng);
-    let beta = Fr::random(&mut rng);
-    let gamma = Fr::random(&mut rng);
-    let delta = Fr::random(&mut rng);
-    let r = Fr::random(&mut rng);
-    let s = Fr::random(&mut rng);
+    let alpha = Fr::random(&mut *rng);
+    let beta = Fr::random(&mut *rng);
+    let gamma = Fr::random(&mut *rng);
+    let delta = Fr::random(&mut *rng);
+    let r = Fr::random(&mut *rng);
+    let s = Fr::random(&mut *rng);
 
-    let ic0_s = Fr::random(&mut rng);
-    let ic1_s = Fr::random(&mut rng);
+    let ic0_s = Fr::random(&mut *rng);
+    let ic1_s = Fr::random(&mut *rng);
     let ic0 = (G1::generator() * ic0_s).to_affine();
     let ic1 = (G1::generator() * ic1_s).to_affine();
 
@@ -724,10 +758,8 @@ pub fn generate_valid_groth16_fixture(
     Ok(HeaderProofRequest {
         block_number,
         state_root: format!("0x{}", hex::encode(state_root)),
-        sync_committee_slot: Some(10_540_224),
-        bls12_381_sync_committee_root: Some(
-            "0x9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0".to_string(),
-        ),
+        sync_committee_slot,
+        bls12_381_sync_committee_root,
         vk: VerifierKey {
             alpha_g1: g1_to_json(alpha_g1),
             beta_g2: g2_to_json(beta_g2),

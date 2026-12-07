@@ -30,6 +30,67 @@ export function buildRelayerApp(relayer: KnightBridgeRelayer) {
     });
   });
 
+  app.get('/api/live-eth-header', async (_req: Request, res: Response) => {
+    const rpcUrl = process.env.ETH_RPC_URL ?? 'https://ethereum-rpc.publicnode.com';
+    const beaconUrl =
+      process.env.ETH_BEACON_API_URL ??
+      'https://ethereum-beacon-api.publicnode.com/eth/v1/beacon/headers/finalized';
+    try {
+      const rpcRes = await fetch(rpcUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(4500),
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'eth_getBlockByNumber',
+          params: ['finalized', false],
+        }),
+      });
+      if (!rpcRes.ok) {
+        throw new Error(`Ethereum RPC HTTP ${rpcRes.status}`);
+      }
+      const rpcJson = (await rpcRes.json()) as {
+        result?: { number: string; stateRoot: string; hash: string; timestamp: string };
+      };
+      const blk = rpcJson.result;
+      if (!blk?.number || !blk?.stateRoot) {
+        throw new Error('Malformed eth_getBlockByNumber response');
+      }
+
+      let syncCommitteeSlot: number | undefined;
+      let bls12381SyncCommitteeRoot: string | undefined;
+      try {
+        const bRes = await fetch(beaconUrl, { signal: AbortSignal.timeout(3000) });
+        if (bRes.ok) {
+          const bJson = (await bRes.json()) as {
+            data?: { root?: string; header?: { message?: { slot?: string } } };
+          };
+          const slotStr = bJson.data?.header?.message?.slot;
+          if (slotStr) syncCommitteeSlot = Number(slotStr);
+          if (bJson.data?.root) bls12381SyncCommitteeRoot = bJson.data.root;
+        }
+      } catch {
+        // Beacon metadata is optional
+      }
+
+      res.json({
+        source: 'live-ethereum-rpc',
+        rpcUrl,
+        blockNumber: Number(BigInt(blk.number)),
+        stateRoot: blk.stateRoot,
+        blockHash: blk.hash,
+        timestamp: Number(BigInt(blk.timestamp)),
+        syncCommitteeSlot,
+        bls12381SyncCommitteeRoot,
+      });
+    } catch (err: any) {
+      res.status(503).json({
+        error: `Unable to reach live Ethereum RPC (${rpcUrl}): ${err?.message ?? String(err)}`,
+      });
+    }
+  });
+
   app.get('/api/ledger/state', async (_req: Request, res: Response) => {
     try {
       const snap = await relayer.getPublicLedgerSnapshot();

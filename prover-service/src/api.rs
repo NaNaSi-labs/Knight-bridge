@@ -1,7 +1,7 @@
 use crate::verifier::{
-    halo2_benchmark_comparison, load_attester_signing_key, signing_key_to_point_json,
-    BenchmarkComparison, HeaderProofRequest, PairingVerifierBackend, Secp256k1PointJson,
-    VerificationOutcome,
+    generate_fresh_groth16_fixture, halo2_benchmark_comparison, load_attester_signing_key,
+    signing_key_to_point_json, BenchmarkComparison, HeaderProofRequest, PairingVerifierBackend,
+    Secp256k1PointJson, VerificationOutcome,
 };
 use axum::{
     extract::State,
@@ -10,7 +10,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
@@ -37,10 +37,20 @@ struct AttesterKeyResponse {
     attester_public_key: Secp256k1PointJson,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateProofRequest {
+    block_number: u64,
+    state_root: String,
+    sync_committee_slot: Option<u64>,
+    bls12_381_sync_committee_root: Option<String>,
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/attester-key", get(get_attester_key))
+        .route("/api/generate-header-proof", post(generate_header_proof))
         .route("/api/verify-pairing", post(verify_pairing))
         .route("/api/benchmarks", get(get_benchmarks))
         .with_state(state)
@@ -75,6 +85,25 @@ async fn verify_pairing(
 ) -> Result<Json<VerificationOutcome>, (StatusCode, Json<ErrorBody>)> {
     match state.backend.verify_with_hints(&req) {
         Ok(outcome) => Ok(Json(outcome)),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: err.to_string(),
+            }),
+        )),
+    }
+}
+
+async fn generate_header_proof(
+    Json(req): Json<GenerateProofRequest>,
+) -> Result<Json<HeaderProofRequest>, (StatusCode, Json<ErrorBody>)> {
+    match generate_fresh_groth16_fixture(
+        req.block_number,
+        &req.state_root,
+        req.sync_committee_slot,
+        req.bls12_381_sync_committee_root,
+    ) {
+        Ok(payload) => Ok(Json(payload)),
         Err(err) => Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorBody {

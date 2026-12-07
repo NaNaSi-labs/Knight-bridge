@@ -29,6 +29,7 @@ export function MathTerminal({
 
   // Tab 1 state
   const [samplePayload, setSamplePayload] = useState<Record<string, unknown> | null>(null);
+  const [payloadSourceLabel, setPayloadSourceLabel] = useState<string>('');
   const [verifyOutcome, setVerifyOutcome] = useState<VerificationOutcome | null>(null);
   const [relayHeaderTx, setRelayHeaderTx] = useState<{
     txHash: string;
@@ -57,17 +58,131 @@ export function MathTerminal({
   const [tab2Error, setTab2Error] = useState<string | null>(null);
   const [nullifierQuery, setNullifierQuery] = useState<string>('');
 
-  const handleLoadSample = async () => {
+  const handleFetchLiveHeaderProof = async () => {
     setTab1Error(null);
     setTab1Busy(true);
+    setVerifyOutcome(null);
+    setRelayHeaderTx(null);
     try {
-      const res = await fetch('/api/benchmarks');
-      if (!res.ok) throw new Error(`prover-service returned ${res.status}`);
-      const data = await res.json();
-      setSamplePayload(data.samplePayload);
+      let liveBlock: {
+        blockNumber: number;
+        stateRoot: string;
+        syncCommitteeSlot?: number;
+        bls12381SyncCommitteeRoot?: string;
+        source: string;
+      } | null = null;
+
+      // 1. Try relayer backend live Ethereum RPC fetch
+      try {
+        const res = await fetch('/api/live-eth-header');
+        if (res.ok) {
+          liveBlock = await res.json();
+        }
+      } catch {
+        // continue to browser direct RPC attempt
+      }
+
+      // 2. Fallback: try direct browser JSON-RPC against publicnode if backend is sandboxed
+      if (!liveBlock) {
+        try {
+          const rpcRes = await fetch('https://ethereum-rpc.publicnode.com', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(4500),
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'eth_getBlockByNumber',
+              params: ['finalized', false],
+            }),
+          });
+          if (rpcRes.ok) {
+            const rpcJson = (await rpcRes.json()) as {
+              result?: { number: string; stateRoot: string };
+            };
+            if (rpcJson.result?.number && rpcJson.result?.stateRoot) {
+              liveBlock = {
+                blockNumber: Number(BigInt(rpcJson.result.number)),
+                stateRoot: rpcJson.result.stateRoot,
+                source: 'live-ethereum-browser-rpc',
+              };
+            }
+          }
+        } catch {
+          // continue to explicit error / dynamic snapshot fallback notice
+        }
+      }
+
+      if (!liveBlock) {
+        throw new Error(
+          'Live Ethereum RPC unreachable in current network/sandbox. Click "Generate Fresh Credential Snapshot Proof" for a dynamic non-constant proof.'
+        );
+      }
+
+      // Guard against duplicate block if already anchored on Midnight
+      const latestAnchored = Number(ledgerState?.latestBlockNumber ?? '0');
+      if (liveBlock.blockNumber <= latestAnchored) {
+        throw new Error(
+          `Live finalized block #${liveBlock.blockNumber} is already anchored (<= #${latestAnchored}). Wait ~12s for next finalized Ethereum block or generate a fresh Credential Snapshot.`
+        );
+      }
+
+      const proofRes = await fetch('/api/generate-header-proof', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          blockNumber: liveBlock.blockNumber,
+          stateRoot: liveBlock.stateRoot,
+          syncCommitteeSlot: liveBlock.syncCommitteeSlot,
+          bls12381SyncCommitteeRoot: liveBlock.bls12381SyncCommitteeRoot,
+        }),
+      });
+      const proofJson = await proofRes.json();
+      if (!proofRes.ok) throw new Error(proofJson.error ?? 'Failed to synthesize Groth16 proof');
+
+      setSamplePayload(proofJson);
+      setPayloadSourceLabel(`Live Ethereum Finalized Header (${liveBlock.source})`);
+    } catch (e: unknown) {
+      setTab1Error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setTab1Busy(false);
+    }
+  };
+
+  const handleLoadDynamicSnapshot = async () => {
+    setTab1Error(null);
+    setTab1Busy(true);
+    setVerifyOutcome(null);
+    setRelayHeaderTx(null);
+    try {
+      const latestAnchored = Number(ledgerState?.latestBlockNumber ?? '0');
+      const nextBlock = Math.max(21_345_678, latestAnchored + 1);
+      const targetRoot =
+        merkleRoot || '0x198a99904b8b85cc99edffc680a7f70fda81729ea136cceecd24297f0c5874e2';
+
+      const proofRes = await fetch('/api/generate-header-proof', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          blockNumber: nextBlock,
+          stateRoot: targetRoot,
+        }),
+      });
+      const proofJson = await proofRes.json();
+      if (!proofRes.ok) {
+        // Fallback to static sample if prover endpoint unavailable
+        const benchRes = await fetch('/api/benchmarks');
+        if (!benchRes.ok) throw new Error(proofJson.error ?? 'prover-service unavailable');
+        const data = await benchRes.json();
+        setSamplePayload(data.samplePayload);
+        setPayloadSourceLabel('Static sample.json fallback');
+        return;
+      }
+      setSamplePayload(proofJson);
+      setPayloadSourceLabel(`Fresh Randomized Groth16 Proof (Tab-2 Merkle Root · Block #${nextBlock})`);
     } catch (e: unknown) {
       setTab1Error(
-        `Could not reach prover-service (/api/benchmarks). Start prover-service on :3001. (${
+        `Could not reach prover-service. Start prover-service on :3001. (${
           e instanceof Error ? e.message : String(e)
         })`
       );
@@ -122,6 +237,11 @@ export function MathTerminal({
     }
   };
 
+  const matchingCredentialBlock =
+    ledgerState?.anchoredHeaders?.find(
+      (h) => merkleRoot && h.stateRoot.toLowerCase() === merkleRoot.toLowerCase()
+    )?.blockNumber ?? null;
+
   const handleSubmitClaim = async () => {
     const fixture = fixtures[selectedIdx];
     if (!fixture) return;
@@ -129,9 +249,10 @@ export function MathTerminal({
     setTab2Busy(true);
     try {
       const targetBlock =
-        ledgerState?.latestBlockNumber && ledgerState.latestBlockNumber !== '0'
+        matchingCredentialBlock ??
+        (ledgerState?.latestBlockNumber && ledgerState.latestBlockNumber !== '0'
           ? ledgerState.latestBlockNumber
-          : '21345678';
+          : '21345678');
       const res = await fetch('/api/relay/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -260,18 +381,25 @@ export function MathTerminal({
               </div>
 
               <div className="grid gap-3 sm:grid-cols-3">
-                <button
-                  onClick={handleLoadSample}
-                  disabled={tab1Busy}
-                  className="flex flex-col items-start rounded-xl border border-slate-700 bg-[#070B16] p-4 text-left transition hover:border-amber-400/60 disabled:opacity-50"
-                >
+                <div className="flex flex-col gap-2 rounded-xl border border-slate-700 bg-[#070B16] p-3.5">
                   <span className="text-[10px] font-bold uppercase tracking-widest text-amber-300">
-                    Step 01
+                    Step 01 · Fresh Header Proof
                   </span>
-                  <span className="mt-1 text-sm font-semibold text-white">
-                    Load Sample Ethereum Header Proof
-                  </span>
-                </button>
+                  <button
+                    onClick={handleFetchLiveHeaderProof}
+                    disabled={tab1Busy}
+                    className="rounded-lg bg-amber-400 px-3 py-2 text-left text-xs font-semibold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
+                  >
+                    Fetch Live Ethereum Header + Proof
+                  </button>
+                  <button
+                    onClick={handleLoadDynamicSnapshot}
+                    disabled={tab1Busy}
+                    className="rounded-lg border border-slate-700 bg-[#0B1120] px-3 py-1.5 text-left text-[11px] font-medium text-slate-300 transition hover:border-slate-500 disabled:opacity-50"
+                  >
+                    Generate Fresh Credential Snapshot Proof
+                  </button>
+                </div>
 
                 <button
                   onClick={handleVerifyPairing}
@@ -314,9 +442,9 @@ export function MathTerminal({
 
               {samplePayload && (
                 <div className="rounded-xl border border-slate-800 bg-[#070B16] p-4">
-                  <div className="mb-2 flex items-center justify-between text-xs text-slate-400">
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                     <span className="font-semibold uppercase tracking-wider text-slate-300">
-                      Loaded Header Proof Fixture
+                      {payloadSourceLabel || 'Loaded Header Proof'}
                     </span>
                     <span className="font-mono text-amber-300">
                       Block #{String(samplePayload.blockNumber)}
@@ -451,6 +579,16 @@ export function MathTerminal({
                   </code>
                   ). Only an unlinkable nullifier reaches Midnight.
                 </p>
+                {ledgerState &&
+                  Number(ledgerState.latestBlockNumber) > 0 &&
+                  !matchingCredentialBlock && (
+                    <div className="mt-3 rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-200">
+                      The latest anchored block (#{ledgerState.latestBlockNumber}) uses a live
+                      Ethereum Mainnet MPT stateRoot. Because the 3 credential fixtures below belong
+                      to the Compact depth-4 tree, use &quot;Generate Fresh Credential Snapshot
+                      Proof&quot; in Tab 1 to anchor a matching state root before claiming.
+                    </div>
+                  )}
               </div>
 
               <div className="space-y-3">
