@@ -780,13 +780,15 @@ export function MathTerminal({
                 </tr>
                 <tr>
                   <td className="px-5 py-4 font-semibold text-amber-200">
-                    Hybrid 4-Pair Groth16 (Active in prover-service)
+                    Optimized 4-Pair Groth16 (Active in prover-service)
                   </td>
                   <td className="px-5 py-4 font-mono">k = 17</td>
-                  <td className="px-5 py-4 font-mono">2,192,773</td>
-                  <td className="px-5 py-4 font-mono">417,158</td>
-                  <td className="px-5 py-4 font-mono font-bold">2,609,931</td>
-                  <td className="px-5 py-4">Verifies 1 dynamic pi_b + 3 fixed VK pairs</td>
+                  <td className="px-5 py-4 font-mono">1,993,106</td>
+                  <td className="px-5 py-4 font-mono">380,031</td>
+                  <td className="px-5 py-4 font-mono font-bold">2,373,137</td>
+                  <td className="px-5 py-4">
+                    2.41x cell reduction · precomputed (-alpha, beta) + 1 final exp
+                  </td>
                 </tr>
                 <tr>
                   <td className="px-5 py-4 font-semibold text-indigo-300">

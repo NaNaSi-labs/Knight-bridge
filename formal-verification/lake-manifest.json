@@ -1,0 +1,6 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages": [],
+ "name": "«halo2-ecc-lean»",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

@@ -154,12 +154,12 @@ export function CorporateLanding({
                 <div className="text-[11px] font-semibold uppercase tracking-widest text-amber-300">
                   4-Pair Groth16 Hybrid (k = 17)
                 </div>
-                <div className="mt-3 text-4xl font-semibold text-white">2.61M</div>
+                <div className="mt-3 text-4xl font-semibold text-white">2.37M</div>
                 <div className="mt-1 text-sm text-slate-400">
-                  Cells for full dynamic pi_B + 3 fixed VK pairs
+                  Cells with precomputed (-alpha, beta) + 1 shared final exp
                 </div>
                 <div className="mt-5 border-t border-white/[0.06] pt-4 font-mono text-xs text-slate-300">
-                  Live in prover-service · ~13.9s verify
+                  2,373,137 total cells · ~12.8s verify
                 </div>
               </div>
             </div>
@@ -206,14 +206,14 @@ export function CorporateLanding({
             <div>
               <div className="mb-2 flex items-center justify-between text-sm">
                 <span className="font-semibold text-amber-200">
-                  Knight Hybrid 4-Pair Groth16 (k=17, Active Prover)
+                  Knight Optimized 4-Pair Groth16 (k=17, Precomputed alpha*beta)
                 </span>
                 <span className="font-mono text-slate-200">
-                  2,609,931 cells · verifies all 4 Groth16 pairings
+                  2,373,137 cells · 2.41x smaller · 1 shared final exp
                 </span>
               </div>
               <div className="h-3 w-full overflow-hidden rounded-full bg-slate-900">
-                <div className="h-full w-[45.6%] rounded-full bg-amber-400" />
+                <div className="h-full w-[41.5%] rounded-full bg-amber-400" />
               </div>
             </div>
 

@@ -1,0 +1,6 @@
+name = "halo2-ecc-lean"
+version = "0.1.0"
+defaultTargets = ["Halo2EccLean"]
+
+[[lean_lib]]
+name = "Halo2EccLean"
