@@ -879,4 +879,55 @@ mod tests {
             .expect("committed sample.json must pass pairing check");
         assert!(out.valid);
     }
+
+    #[test]
+    fn test_compare_groth16_optimized_vs_standard_pairing_chip() {
+        use crate::halo2_pairing::run_standard_groth16_baseline;
+        let req = sample_request();
+        let (
+            _,
+            _,
+            _,
+            pi_a,
+            pi_b,
+            neg_alpha,
+            beta,
+            neg_vk_x,
+            gamma,
+            neg_pi_c,
+            delta,
+        ) = validate_request_and_compute_vk_x(&req).unwrap();
+
+        let opt = run_halo2_groth16_circuit(
+            pi_a, pi_b, neg_alpha, beta, neg_vk_x, gamma, neg_pi_c, delta, false,
+        )
+        .expect("optimized Groth16 Halo2 circuit must pass");
+
+        let std_base = run_standard_groth16_baseline(
+            pi_a, pi_b, neg_alpha, beta, neg_vk_x, gamma, neg_pi_c, delta,
+        )
+        .expect("regular PairingChip 4-pair Groth16 baseline must pass");
+
+        let cell_reduction = std_base.total_cells as f64 / opt.total_cells as f64;
+        let mock_speedup = std_base.circuit_verify_ms / opt.circuit_verify_ms;
+        println!(
+            "\n=== APPLES-TO-APPLES 4-PAIR GROTH16 BENCHMARK (88x3 limbs, lkp14) ===\n\
+             Regular PairingChip Baseline (k={}): {} adv + {} lkp = {} total cells ({:.2} ms MockProver)\n\
+             Knight Single-Step + Precomputed K (k={}): {} adv + {} lkp = {} total cells ({:.2} ms MockProver)\n\
+             Cell Reduction: {:.2}x fewer cells | MockProver Speedup: {:.2}x\n",
+            std_base.degree_k,
+            std_base.total_advice_cells,
+            std_base.total_lookup_cells,
+            std_base.total_cells,
+            std_base.circuit_verify_ms,
+            opt.degree_k,
+            opt.total_advice_cells,
+            opt.total_lookup_cells,
+            opt.total_cells,
+            opt.circuit_verify_ms,
+            cell_reduction,
+            mock_speedup
+        );
+        assert!(opt.total_cells < std_base.total_cells);
+    }
 }

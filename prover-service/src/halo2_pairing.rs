@@ -43,7 +43,7 @@ use halo2_ecc::{
         challenge::ChallengeConversionChip,
         pairing::{
             neg_twisted_frobenius, sparse_line_function_equal, sparse_line_function_unequal,
-            twisted_frobenius,
+            twisted_frobenius, PairingChip,
         },
         polynomial::{poly_div_by_M_vec, poly_mul_vec, Poly10, Poly11},
         proving_fixed_pairing::{
@@ -82,10 +82,10 @@ pub struct Halo2CircuitStats {
     pub shplonk_proof_bytes: Option<usize>,
 }
 
-/// Complete offline witness for the optimized Groth16 BN254 pairing check with ONE shared final
-/// exponentiation and a precomputed constant Miller loop `f_ab = miller(-alpha_g1, beta_g2)`:
+/// Complete offline witness for the optimized single-step Groth16 BN254 pairing check
+/// with ONE shared final exponentiation and precomputed constant `f_ab = miller(-alpha_g1, beta_g2)`:
 ///   f_ab * e_miller(pi_a, pi_b) * e_miller(-vk_x, gamma_g2) * e_miller(-pi_c, delta_g2) * w = c^{lambda_s}
-/// eliminating `alpha_g1` on-curve checks and all 91 `beta_g2` Miller line evaluations in-circuit.
+/// Every Miller double and add step fuses all 5 polynomials into ONE `assert_poly_mul_identity_zero`.
 #[derive(Clone, Debug)]
 pub struct KnightGroth16Witness {
     pub alpha_beta_miller_poly: Poly11,
@@ -93,10 +93,10 @@ pub struct KnightGroth16Witness {
     pub cinv_poly: Poly11,
     pub q_inv_poly: Poly10,
     pub w_poly: Poly11,
-    /// Two compact 3-factor sub-steps per Miller doubling (`Q` degree <= 21)
-    pub double_steps: Vec<[FusedStepWitness; 2]>,
-    /// Two compact 3-factor sub-steps per non-zero NAF Miller addition (`Q` degree <= 21)
-    pub add_steps: Vec<[FusedStepWitness; 2]>,
+    /// Single fused step per Miller doubling (`acc^2 * l0 * l1 * l2` mod `M(z)`)
+    pub double_steps: Vec<FusedStepWitness>,
+    /// Single fused step per non-zero NAF Miller addition (`acc * c^{+-1} * l0 * l1 * l2` mod `M(z)`)
+    pub add_steps: Vec<FusedStepWitness>,
     /// Single-step Frobenius line 1 (`acc * l0 * l1 * l2`)
     pub frob_line1_step: FusedStepWitness,
     /// Single-step Frobenius line 2 (`acc * l0 * l1 * l2`)
@@ -114,6 +114,25 @@ fn fuse_poly_step(factors: &[Poly11]) -> FusedStepWitness {
     }
     let (q_poly, out_poly) = poly_div_by_M_vec(&prod);
     FusedStepWitness { q_poly, out_poly }
+}
+
+/// Evaluates up to 66 polynomial coefficients safely using `ProvingFixedPairingChip::dot_eval_poly`
+/// (`<= 33` terms per chunk so CRT limb bounds remain strictly within the Lean-verified `<= 33` cap).
+fn dot_eval_poly_safe<F: halo2_base::utils::BigPrimeField>(
+    fixed_chip: &ProvingFixedPairingChip<F>,
+    fp_chip: &FpChip<F>,
+    ctx: &mut Context<F>,
+    coeffs: &[FpPoint<F>],
+    z_powers: &[FpPoint<F>],
+) -> FpPoint<F> {
+    if coeffs.len() <= 33 {
+        return fixed_chip.dot_eval_poly(ctx, coeffs, z_powers);
+    }
+    let split = 33usize;
+    let lo = fixed_chip.dot_eval_poly(ctx, &coeffs[..split], &z_powers[..split]);
+    let hi = fixed_chip.dot_eval_poly(ctx, &coeffs[split..], &z_powers[split..coeffs.len()]);
+    let sum = fp_chip.add_no_carry(ctx, &lo, &hi);
+    fp_chip.carry_mod(ctx, sum)
 }
 
 /// Offline precomputation of the unnormalized BN254 Miller loop `f(-alpha_g1, beta_g2)`
@@ -169,7 +188,7 @@ pub fn verify_groth16_native_pairing(
 }
 
 /// Generates all prover witnesses (`c`, `c_inv`, `Q_inv`, `w` in `F_{p^6}`, precomputed constant
-/// `f(-alpha_g1, beta_g2)`, and 3-pair fused Miller loop steps + 1 shared Frobenius tail).
+/// `f(-alpha_g1, beta_g2)`, and single-identity 3-pair fused Miller loop steps + 1 shared Frobenius tail).
 pub fn generate_groth16_pairing_witness(
     pi_a: G1Affine,
     pi_b: G2Affine,
@@ -253,19 +272,17 @@ pub fn generate_groth16_pairing_witness(
     for &naf in SIX_U_PLUS_2_NAF[..64].iter().rev() {
         let [l0, l1, l2] = line_poly(line_idx);
         line_idx += 1;
-        let dbl_a = fuse_poly_step(&[acc, acc, l0]);
-        let dbl_b = fuse_poly_step(&[dbl_a.out_poly, l1, l2]);
-        acc = dbl_b.out_poly;
-        double_steps.push([dbl_a, dbl_b]);
+        let dbl = fuse_poly_step(&[acc, acc, l0, l1, l2]);
+        acc = dbl.out_poly;
+        double_steps.push(dbl);
 
         if naf != 0 {
             let c_fac = if naf == 1 { cinv_poly } else { c_poly };
             let [l0, l1, l2] = line_poly(line_idx);
             line_idx += 1;
-            let add_a = fuse_poly_step(&[acc, c_fac, l0]);
-            let add_b = fuse_poly_step(&[add_a.out_poly, l1, l2]);
-            acc = add_b.out_poly;
-            add_steps.push([add_a, add_b]);
+            let add = fuse_poly_step(&[acc, c_fac, l0, l1, l2]);
+            acc = add.out_poly;
+            add_steps.push(add);
         }
     }
     assert_eq!(line_idx, 89);
@@ -308,13 +325,6 @@ pub fn generate_groth16_pairing_witness(
     })
 }
 
-struct LoadedStepPair<F: halo2_base::utils::BigPrimeField> {
-    a_q: Vec<FpPoint<F>>,
-    a_out: Vec<FpPoint<F>>,
-    b_q: Vec<FpPoint<F>>,
-    b_out: Vec<FpPoint<F>>,
-}
-
 struct LoadedFusedStep<F: halo2_base::utils::BigPrimeField> {
     q: Vec<FpPoint<F>>,
     out: Vec<FpPoint<F>>,
@@ -329,8 +339,8 @@ struct LoadedGroth16Witness<F: halo2_base::utils::BigPrimeField> {
     pi1_cinv_pts: Vec<FpPoint<F>>,
     pi2_c_pts: Vec<FpPoint<F>>,
     pi3_cinv_pts: Vec<FpPoint<F>>,
-    double_steps: Vec<LoadedStepPair<F>>,
-    add_steps: Vec<LoadedStepPair<F>>,
+    double_steps: Vec<LoadedFusedStep<F>>,
+    add_steps: Vec<LoadedFusedStep<F>>,
     frob_line1_step: LoadedFusedStep<F>,
     frob_line2_step: LoadedFusedStep<F>,
     tail1_q: Vec<FpPoint<F>>,
@@ -346,12 +356,11 @@ pub struct KnightGroth16Config {
     pub q_challenge: Selector,
 }
 
-/// Optimized 2-Phase Witness-Assisted BN254 Groth16 Pairing Circuit built on `halo2-ecc`:
+/// Single-Step-Per-Iteration Witness-Assisted BN254 Groth16 Pairing Circuit built on `halo2-ecc`:
 /// - Uses ONE shared final exponentiation (`c_inv` + Frobenius tail) across all Groth16 pairings.
-/// - Precomputes constant `f(-alpha_g1, beta_g2)` offline (`load_constant`) and skips all
-///   91 Miller evaluations for `beta_g2` and curve checks for `alpha_g1`.
-/// - Runs in-circuit 3-pair Miller loop across dynamic `(pi_a, pi_b)` (with `G2[r]` check)
-///   and fixed VK `(-vk_x, gamma_g2)`, `(-pi_c, delta_g2)`.
+/// - Precomputes constant `f(-alpha_g1, beta_g2)` offline (`load_constant`).
+/// - Collapses every Miller doubling & addition step across `(pi_b, gamma, delta)` into a single
+///   `assert_poly_mul_identity_zero` mod `M(z)` (eliminating 89 intermediate sub-step witnesses).
 #[derive(Clone)]
 pub struct KnightGroth16PairingCircuit {
     pub k: usize,
@@ -444,9 +453,6 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
             q_poly: vec![Fq::zero(); q_len],
             out_poly: [Fq::zero(); 12],
         };
-        let zero_pair = |pair: &[FusedStepWitness; 2]| {
-            [zero_step(pair[0].q_poly.len()), zero_step(pair[1].q_poly.len())]
-        };
         Self {
             k: self.k,
             pi_a: G1Affine::generator(),
@@ -461,8 +467,18 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
                 cinv_poly: [Fq::zero(); 12],
                 q_inv_poly: [Fq::zero(); 11],
                 w_poly: [Fq::zero(); 12],
-                double_steps: self.witness.double_steps.iter().map(zero_pair).collect(),
-                add_steps: self.witness.add_steps.iter().map(zero_pair).collect(),
+                double_steps: self
+                    .witness
+                    .double_steps
+                    .iter()
+                    .map(|s| zero_step(s.q_poly.len()))
+                    .collect(),
+                add_steps: self
+                    .witness
+                    .add_steps
+                    .iter()
+                    .map(|s| zero_step(s.q_poly.len()))
+                    .collect(),
                 frob_line1_step: zero_step(self.witness.frob_line1_step.q_poly.len()),
                 frob_line2_step: zero_step(self.witness.frob_line2_step.q_poly.len()),
                 tail1_step: zero_step(self.witness.tail1_step.q_poly.len()),
@@ -475,7 +491,7 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
     fn configure(meta: &mut ConstraintSystem<Fr>) -> Self::Config {
         let gate_params = FlexGateConfigParams {
             k: 17,
-            num_advice_per_phase: vec![12, 8],
+            num_advice_per_phase: vec![12, 6],
             num_fixed: 1,
         };
         let range_config = RangeConfig::configure(meta, gate_params, &[3, 2], 14);
@@ -510,7 +526,7 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
         let lines_gamma = precompute_lines_bn254(&self.gamma);
         let lines_delta = precompute_lines_bn254(&self.delta);
 
-        // --- PHASE 0: Enforce G1/G2 curve + G2[r] subgroup on pi_b, 91 dynamic lines, load 3-pair + tail witnesses ---
+        // --- PHASE 0: Enforce G1/G2 curve + G2[r] subgroup on pi_b, 91 dynamic lines, load single-step witnesses ---
         let (p1_pt, p2_pt, lines0_dyn, loaded) = {
             let ctx = core.main(0);
             let fp_chip = FpChip::<Fr>::new(&range_chip, 88, 3);
@@ -564,12 +580,6 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
                 q: load_poly(ctx, &s.q_poly),
                 out: load_poly(ctx, &s.out_poly),
             };
-            let load_pair = |ctx: &mut Context<Fr>, pair: &[FusedStepWitness; 2]| LoadedStepPair {
-                a_q: load_poly(ctx, &pair[0].q_poly),
-                a_out: load_poly(ctx, &pair[0].out_poly),
-                b_q: load_poly(ctx, &pair[1].q_poly),
-                b_out: load_poly(ctx, &pair[1].out_poly),
-            };
 
             let alpha_beta_miller_pts =
                 load_const_poly(ctx, &self.witness.alpha_beta_miller_poly);
@@ -600,8 +610,18 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
                 pi1_cinv_pts,
                 pi2_c_pts,
                 pi3_cinv_pts,
-                double_steps: self.witness.double_steps.iter().map(|p| load_pair(ctx, p)).collect(),
-                add_steps: self.witness.add_steps.iter().map(|p| load_pair(ctx, p)).collect(),
+                double_steps: self
+                    .witness
+                    .double_steps
+                    .iter()
+                    .map(|s| load_step(ctx, s))
+                    .collect(),
+                add_steps: self
+                    .witness
+                    .add_steps
+                    .iter()
+                    .map(|s| load_step(ctx, s))
+                    .collect(),
                 frob_line1_step: load_step(ctx, &self.witness.frob_line1_step),
                 frob_line2_step: load_step(ctx, &self.witness.frob_line2_step),
                 tail1_q: load_poly(ctx, &self.witness.tail1_step.q_poly),
@@ -613,7 +633,7 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
         };
 
         layouter.assign_region(
-            || "Knight-Bridge Optimized Groth16 Pairing Check (Precomputed Alpha*Beta)",
+            || "Knight-Bridge Single-Step Groth16 Pairing Check",
             |mut region| {
                 let usable_rows = range_config.gate.max_rows;
                 core.phase_manager[0].assign_raw(
@@ -642,7 +662,7 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
                     let fixed_chip = ProvingFixedPairingChip::new(&fp_chip);
                     let dyn_chip = ProvingPairingChip::new(&fp_chip);
 
-                    let (z_powers, z6_minus_9) = fixed_chip.compute_z_powers_up_to(ctx, &z_pt, 32);
+                    let (z_powers, z6_minus_9) = fixed_chip.compute_z_powers_up_to(ctx, &z_pt, 43);
                     let m_z = fixed_chip.eval_M(ctx, &z_powers[6]);
                     let pre_dyn = dyn_chip.precompute_dynamic_line_eval(ctx, &z_powers, &z6_minus_9);
                     let pre_1 = fixed_chip.precompute_pair_eval(ctx, &p1_pt, &z_powers, &z6_minus_9);
@@ -665,52 +685,39 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
                         (l0, l1, l2)
                     };
 
-                    let check_sub_pair = |ctx: &mut Context<Fr>,
-                                          first_factors: &[&FpPoint<Fr>],
-                                          pair: &LoadedStepPair<Fr>,
-                                          l1: &FpPoint<Fr>,
-                                          l2: &FpPoint<Fr>|
-                     -> FpPoint<Fr> {
-                        let a_q_z = fixed_chip.dot_eval_poly(ctx, &pair.a_q, &z_powers);
-                        let a_out_z = fixed_chip.dot_eval_poly(ctx, &pair.a_out, &z_powers);
-                        fixed_chip.assert_poly_mul_identity_zero(ctx, first_factors, &a_out_z, &a_q_z, &m_z);
-
-                        let b_q_z = fixed_chip.dot_eval_poly(ctx, &pair.b_q, &z_powers);
-                        let b_out_z = fixed_chip.dot_eval_poly(ctx, &pair.b_out, &z_powers);
-                        fixed_chip.assert_poly_mul_identity_zero(
-                            ctx,
-                            &[&a_out_z, l1, l2],
-                            &b_out_z,
-                            &b_q_z,
-                            &m_z,
-                        );
-                        b_out_z
-                    };
-
                     for &naf in SIX_U_PLUS_2_NAF[..64].iter().rev() {
                         let (l0, l1, l2) = eval_3_lines(ctx, line_idx);
                         line_idx += 1;
-                        acc_z = check_sub_pair(
-                            ctx,
-                            &[&acc_z, &acc_z, &l0],
-                            &loaded.double_steps[dbl_idx],
-                            &l1,
-                            &l2,
-                        );
+                        let step = &loaded.double_steps[dbl_idx];
                         dbl_idx += 1;
+                        let q_z = dot_eval_poly_safe(&fixed_chip, &fp_chip, ctx, &step.q, &z_powers);
+                        let out_z = fixed_chip.dot_eval_poly(ctx, &step.out, &z_powers);
+                        fixed_chip.assert_poly_mul_identity_zero(
+                            ctx,
+                            &[&acc_z, &acc_z, &l0, &l1, &l2],
+                            &out_z,
+                            &q_z,
+                            &m_z,
+                        );
+                        acc_z = out_z;
 
                         if naf != 0 {
                             let c_fac_z = if naf == 1 { &cinv_z } else { &c_z };
                             let (l0, l1, l2) = eval_3_lines(ctx, line_idx);
                             line_idx += 1;
-                            acc_z = check_sub_pair(
-                                ctx,
-                                &[&acc_z, c_fac_z, &l0],
-                                &loaded.add_steps[add_idx],
-                                &l1,
-                                &l2,
-                            );
+                            let step = &loaded.add_steps[add_idx];
                             add_idx += 1;
+                            let q_z =
+                                dot_eval_poly_safe(&fixed_chip, &fp_chip, ctx, &step.q, &z_powers);
+                            let out_z = fixed_chip.dot_eval_poly(ctx, &step.out, &z_powers);
+                            fixed_chip.assert_poly_mul_identity_zero(
+                                ctx,
+                                &[&acc_z, c_fac_z, &l0, &l1, &l2],
+                                &out_z,
+                                &q_z,
+                                &m_z,
+                            );
+                            acc_z = out_z;
                         }
                     }
                     assert_eq!(line_idx, 89);
@@ -720,7 +727,8 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
                         (90usize, &loaded.frob_line2_step),
                     ] {
                         let (l0, l1, l2) = eval_3_lines(ctx, idx_line);
-                        let q_z = fixed_chip.dot_eval_poly(ctx, &step.q, &z_powers);
+                        let q_z =
+                            dot_eval_poly_safe(&fixed_chip, &fp_chip, ctx, &step.q, &z_powers);
                         let out_z = fixed_chip.dot_eval_poly(ctx, &step.out, &z_powers);
                         fixed_chip.assert_poly_mul_identity_zero(
                             ctx,
@@ -793,6 +801,169 @@ impl Circuit<Fr> for KnightGroth16PairingCircuit {
 
         Ok(())
     }
+}
+
+/// Apples-to-apples regular non-native `PairingChip` Groth16 baseline (`88x3` limbs, `lookup_bits=14`)
+/// verifying the exact same 4-pair Groth16 equation via `multi_miller_loop` + `final_exp`.
+#[derive(Clone)]
+pub struct StandardGroth16BaselineCircuit {
+    pub k: usize,
+    pub pi_a: G1Affine,
+    pub pi_b: G2Affine,
+    pub neg_alpha: G1Affine,
+    pub beta: G2Affine,
+    pub neg_vk_x: G1Affine,
+    pub gamma: G2Affine,
+    pub neg_pi_c: G1Affine,
+    pub delta: G2Affine,
+    pub stats_out: Arc<Mutex<Option<Halo2CircuitStats>>>,
+}
+
+impl Circuit<Fr> for StandardGroth16BaselineCircuit {
+    type Config = RangeConfig<Fr>;
+    type FloorPlanner = SimpleFloorPlanner;
+    type Params = ();
+
+    fn without_witnesses(&self) -> Self {
+        Self {
+            k: self.k,
+            pi_a: G1Affine::generator(),
+            pi_b: G2Affine::generator(),
+            neg_alpha: G1Affine::generator(),
+            beta: self.beta,
+            neg_vk_x: G1Affine::generator(),
+            gamma: self.gamma,
+            neg_pi_c: G1Affine::generator(),
+            delta: self.delta,
+            stats_out: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fr>) -> Self::Config {
+        let gate_params = FlexGateConfigParams {
+            k: 18,
+            num_advice_per_phase: vec![40],
+            num_fixed: 1,
+        };
+        RangeConfig::configure(meta, gate_params, &[8], 14)
+    }
+
+    fn synthesize(&self, range_config: Self::Config, mut layouter: impl Layouter<Fr>) -> Result<(), Error> {
+        range_config.load_lookup_table(&mut layouter)?;
+        let mut core = MultiPhaseCoreManager::new(false);
+        let lookup_manager = [(); 3].map(|_| LookupAnyManager::new(false, core.copy_manager.clone()));
+        let range_chip = RangeChip::new(range_config.lookup_bits(), lookup_manager.clone());
+
+        {
+            let ctx = core.main(0);
+            let fp_chip = FpChip::<Fr>::new(&range_chip, 88, 3);
+            let g1_chip = EccChip::new(&fp_chip);
+            let p0 = g1_chip.load_private_unchecked(ctx, (self.pi_a.x, self.pi_a.y));
+            assert_g1_on_curve(&fp_chip, ctx, &p0);
+            let p1 = g1_chip.load_private_unchecked(ctx, (self.neg_alpha.x, self.neg_alpha.y));
+            assert_g1_on_curve(&fp_chip, ctx, &p1);
+            let p2 = g1_chip.load_private_unchecked(ctx, (self.neg_vk_x.x, self.neg_vk_x.y));
+            assert_g1_on_curve(&fp_chip, ctx, &p2);
+            let p3 = g1_chip.load_private_unchecked(ctx, (self.neg_pi_c.x, self.neg_pi_c.y));
+            assert_g1_on_curve(&fp_chip, ctx, &p3);
+
+            let fp2_chip = Fp2Chip::new(&fp_chip);
+            let g2_chip = EccChip::new(&fp2_chip);
+            let q0 = g2_chip.load_private_unchecked(ctx, (self.pi_b.x, self.pi_b.y));
+            assert_g2_on_curve_and_subgroup(&fp2_chip, ctx, &q0);
+            let q1 = g2_chip.load_private_unchecked(ctx, (self.beta.x, self.beta.y));
+            assert_g2_on_curve_and_subgroup(&fp2_chip, ctx, &q1);
+            let q2 = g2_chip.load_private_unchecked(ctx, (self.gamma.x, self.gamma.y));
+            assert_g2_on_curve_and_subgroup(&fp2_chip, ctx, &q2);
+            let q3 = g2_chip.load_private_unchecked(ctx, (self.delta.x, self.delta.y));
+            assert_g2_on_curve_and_subgroup(&fp2_chip, ctx, &q3);
+
+            let pairing_chip = PairingChip::new(&fp_chip);
+            let f = pairing_chip.multi_miller_loop(ctx, vec![(&p0, &q0), (&p1, &q1), (&p2, &q2), (&p3, &q3)]);
+            let out = pairing_chip.final_exp(ctx, f);
+
+            let one = fp_chip.load_constant(ctx, Fq::one());
+            let zero = fp_chip.load_constant(ctx, Fq::zero());
+            fp_chip.assert_equal(ctx, &out.0[0], &one);
+            for i in 1..12 {
+                fp_chip.assert_equal(ctx, &out.0[i], &zero);
+            }
+        }
+
+        let adv = core.phase_manager[0].total_advice();
+        let lkp = lookup_manager[0].total_rows();
+        if let Ok(mut slot) = self.stats_out.lock() {
+            *slot = Some(Halo2CircuitStats {
+                degree_k: self.k as u32,
+                phase0_advice_cells: adv,
+                phase1_advice_cells: 0,
+                phase0_lookup_cells: lkp,
+                phase1_lookup_cells: 0,
+                total_advice_cells: adv,
+                total_lookup_cells: lkp,
+                total_cells: adv + lkp,
+                circuit_verify_ms: 0.0,
+                mode: "halo2-standard-pairing-baseline".to_string(),
+                shplonk_proof_bytes: None,
+            });
+        }
+
+        layouter.assign_region(
+            || "Standard 4-Pair Groth16 Pairing Baseline",
+            |mut region| {
+                let usable_rows = range_config.gate.max_rows;
+                core.phase_manager[0].assign_raw(
+                    &(range_config.gate.basic_gates[0].clone(), usable_rows),
+                    &mut region,
+                );
+                assign_phase_lookups(&range_config, &lookup_manager[0], &core, &mut region, 0);
+                core.copy_manager.assign_raw(&range_config.gate.constants, &mut region);
+                Ok(())
+            },
+        )?;
+        Ok(())
+    }
+}
+
+/// Runs the apples-to-apples regular `PairingChip` 4-pair Groth16 baseline (`MockProver`).
+pub fn run_standard_groth16_baseline(
+    pi_a: G1Affine,
+    pi_b: G2Affine,
+    neg_alpha: G1Affine,
+    beta: G2Affine,
+    neg_vk_x: G1Affine,
+    gamma: G2Affine,
+    neg_pi_c: G1Affine,
+    delta: G2Affine,
+) -> Result<Halo2CircuitStats> {
+    let start = Instant::now();
+    let stats_slot = Arc::new(Mutex::new(None));
+    let k = 18usize;
+    let circuit = StandardGroth16BaselineCircuit {
+        k,
+        pi_a,
+        pi_b,
+        neg_alpha,
+        beta,
+        neg_vk_x,
+        gamma,
+        neg_pi_c,
+        delta,
+        stats_out: Arc::clone(&stats_slot),
+    };
+    let prover = MockProver::run(k as u32, &circuit, vec![])
+        .map_err(|e| anyhow::anyhow!("Standard MockProver::run failed: {e:?}"))?;
+    prover
+        .verify()
+        .map_err(|errs| anyhow::anyhow!("Standard baseline circuit failure: {errs:?}"))?;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut stats = stats_slot
+        .lock()
+        .map_err(|_| anyhow::anyhow!("stats lock poisoned"))?
+        .clone()
+        .unwrap_or_default();
+    stats.circuit_verify_ms = elapsed_ms;
+    Ok(stats)
 }
 
 /// Executes the real 2-phase Halo2 witness-assisted Groth16 pairing circuit (`MockProver` by default,

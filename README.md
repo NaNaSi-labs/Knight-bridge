@@ -28,7 +28,8 @@ Ethereum Beacon Chain -> Midnight Network Preprod (Ledger 9) privacy-preserving 
 | Strategy | Advice Cells | Lookup Cells | Total Cells | SHPLONK / Circuit Time |
 | :--- | :--- | :--- | :--- | :--- |
 | Witness-Assisted Fixed-G2 2-Pair ($k=16$) | 831,918 | 164,453 | 996,371 | 28.92s SHPLONK prove (12.86ms verify, 6,240 B) |
-| Witness-Assisted 4-Pair Groth16 Optimized ($k=17$) | 1,993,106 | 380,031 | 2,373,137 | Precomputed `f(-alpha, beta)` + 1 shared final exp (`~12.8s`) |
+| Witness-Assisted 4-Pair Groth16 Single-Step ($k=17$) | 1,797,412 | 339,305 | 2,136,717 | 4.08x fewer cells than regular 4-pair `PairingChip` (1.98x faster MockProver) |
+| Regular 4-Pair Groth16 `PairingChip` ($k=18$) | 7,633,192 | 1,089,244 | 8,722,436 | Apples-to-apples 4-pair baseline (`28.86s` MockProver) |
 | Witness-Assisted Dynamic-G2 2-Pair ($k=17$) | 2,252,058 | 413,741 | 2,665,799 | 86.11s SHPLONK prove (11.39ms verify, 7,392 B) |
 | Naive Standard `PairingChip` 2-Pair ($k=17$) | 5,030,394 | 685,708 | 5,716,102 | 164.05s SHPLONK prove (20.74ms verify, 15,264 B) |
 

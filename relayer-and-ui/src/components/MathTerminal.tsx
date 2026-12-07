@@ -463,10 +463,11 @@ export function MathTerminal({
                 Eliminate e(−α, β) Miller Loop
               </div>
               <p className="mt-2 text-xs leading-relaxed text-slate-400">
-                Precomputing <span className="font-mono">K = f(−α, β)</span> drops all 91 β-line
-                evaluations &amp; α curve gates, cutting{' '}
-                <span className="font-mono text-amber-200">236,794</span> cells (
-                <span className="font-mono">2.61M -&gt; 2.37M</span>, ~1.14x faster).
+                Precomputing <span className="font-mono">K = f(−α, β)</span> and fusing all 5
+                step factors cut{' '}
+                <span className="font-mono text-amber-200">473,214</span> cells (
+                <span className="font-mono">2.61M -&gt; 2.14M</span>,{' '}
+                <span className="font-mono">4.08x</span> fewer than regular 4-pair PairingChip).
               </p>
             </div>
 
@@ -952,15 +953,25 @@ export function MathTerminal({
                 </tr>
                 <tr>
                   <td className="px-5 py-4 font-semibold text-amber-200">
-                    Optimized 4-Pair Groth16 (Active in prover-service)
+                    Single-Step 4-Pair Groth16 (Active in prover-service)
                   </td>
                   <td className="px-5 py-4 font-mono">k = 17</td>
-                  <td className="px-5 py-4 font-mono">1,993,106</td>
-                  <td className="px-5 py-4 font-mono">380,031</td>
-                  <td className="px-5 py-4 font-mono font-bold">2,373,137</td>
+                  <td className="px-5 py-4 font-mono">1,797,412</td>
+                  <td className="px-5 py-4 font-mono">339,305</td>
+                  <td className="px-5 py-4 font-mono font-bold">2,136,717</td>
                   <td className="px-5 py-4">
-                    2.41x cell reduction · precomputed (-alpha, beta) + 1 final exp
+                    4.08x cell reduction vs. regular 4-pair PairingChip (1.98x MockProver speedup)
                   </td>
+                </tr>
+                <tr className="text-slate-400">
+                  <td className="px-5 py-4 font-medium">
+                    Regular 4-Pair Groth16 PairingChip Baseline
+                  </td>
+                  <td className="px-5 py-4 font-mono">k = 18</td>
+                  <td className="px-5 py-4 font-mono">7,633,192</td>
+                  <td className="px-5 py-4 font-mono">1,089,244</td>
+                  <td className="px-5 py-4 font-mono">8,722,436</td>
+                  <td className="px-5 py-4">1.00x baseline · 28.86s MockProver (k=18 domain)</td>
                 </tr>
                 <tr>
                   <td className="px-5 py-4 font-semibold text-indigo-300">
