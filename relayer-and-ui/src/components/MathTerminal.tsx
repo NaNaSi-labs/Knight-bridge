@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type {
   CredentialFixtureItem,
   PublicLedgerSnapshot,
@@ -26,6 +26,14 @@ export function MathTerminal({
   onNavigateHome,
 }: MathTerminalProps) {
   const [activeTab, setActiveTab] = useState<'consensus' | 'claim'>('consensus');
+  const [morphToK, setMorphToK] = useState<boolean>(false);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setMorphToK((prev) => !prev);
+    }, 7000);
+    return () => window.clearInterval(id);
+  }, []);
 
   // Tab 1 state
   const [samplePayload, setSamplePayload] = useState<Record<string, unknown> | null>(null);
@@ -328,14 +336,178 @@ export function MathTerminal({
 
       {/* Main Math & Circuit Console */}
       <main className="mx-auto max-w-7xl px-6 py-10">
+        {/* Opening Mathematical Equation & Techniques Section (Math Console Only) */}
+        <section className="mb-12 rounded-2xl border border-amber-400/25 bg-[#080D1A] p-6 sm:p-8">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-5">
+            <div>
+              <div className="text-xs font-semibold uppercase tracking-[0.2em] text-amber-300">
+                Mathematical Architecture · Groth16 on BN254 via Halo2
+              </div>
+              <h1 className="mt-1 text-2xl font-bold tracking-tight text-white sm:text-3xl">
+                Official Pairing Equation &amp; Witness-Assisted Optimization
+              </h1>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMorphToK((v) => !v)}
+              className="inline-flex items-center gap-2 rounded-full border border-amber-400/35 bg-amber-400/10 px-3.5 py-1.5 font-mono text-[11px] font-semibold text-amber-200 transition hover:bg-amber-400/20"
+            >
+              <span
+                className={`h-2 w-2 rounded-full transition-colors duration-500 ${
+                  morphToK ? 'bg-amber-400' : 'bg-indigo-400'
+                }`}
+              />
+              {morphToK ? 'Mode: Precomputed Constant K' : 'Mode: Full Pairing e(−α, β)'} · 7s cycle
+            </button>
+          </div>
+
+          {/* Interactive Official Groth16 Pairing Equation with 7s e(-alpha, beta) <-> Giant K Morph */}
+          <div className="mt-6 rounded-2xl border border-slate-800 bg-[#04060D] px-5 py-8 text-center">
+            <div className="mb-3 text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-400">
+              BN254 Multi-Pairing Groth16 Verification Check (Fused Into One Shared Final Exp)
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-4 font-serif text-xl text-white sm:text-2xl lg:text-3xl">
+              <span className="rounded-lg border border-indigo-500/30 bg-indigo-950/30 px-3 py-1.5">
+                <span className="italic text-indigo-300">e</span>(π
+                <sub className="text-sm text-slate-300">A</sub>, π
+                <sub className="text-sm text-slate-300">B</sub>)
+              </span>
+
+              <span className="text-slate-500">·</span>
+
+              {/* Morphing Term: e(-alpha, beta) <-> Giant K every 7 seconds */}
+              <span
+                className={`relative inline-flex min-w-[168px] items-center justify-center rounded-xl border px-4 py-1.5 transition-all duration-700 ${
+                  morphToK
+                    ? 'scale-110 border-amber-400/70 bg-amber-400/15 shadow-lg shadow-amber-400/20'
+                    : 'scale-100 border-slate-700 bg-slate-900/70'
+                }`}
+                title="VK constant pairing e(-α, β) precomputed offline as K"
+              >
+                {morphToK ? (
+                  <span className="flex items-baseline gap-2">
+                    <span className="font-serif text-4xl font-bold tracking-tight text-amber-300 sm:text-5xl">
+                      K
+                    </span>
+                    <span className="font-mono text-[10px] uppercase tracking-widest text-amber-200/80">
+                      const
+                    </span>
+                  </span>
+                ) : (
+                  <span>
+                    <span className="italic text-amber-300">e</span>(−α, β)
+                  </span>
+                )}
+              </span>
+
+              <span className="text-slate-500">·</span>
+
+              <span className="rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-3 py-1.5">
+                <span className="italic text-emerald-300">e</span>(−vk
+                <sub className="text-sm text-slate-300">x</sub>, γ)
+              </span>
+
+              <span className="text-slate-500">·</span>
+
+              <span className="rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-3 py-1.5">
+                <span className="italic text-emerald-300">e</span>(−π
+                <sub className="text-sm text-slate-300">C</sub>, δ)
+              </span>
+
+              <span className="px-1 text-slate-300">=</span>
+
+              <span className="rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-1.5 font-mono text-emerald-300">
+                1 ∈ G<sub className="text-sm">T</sub>
+              </span>
+            </div>
+
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs text-slate-400">
+              <span>
+                <span className="font-mono text-indigo-300">e(π_A, π_B)</span>: 1 dynamic G₂ pair
+                (with G₂[r] subgroup check)
+              </span>
+              <span>
+                <span className="font-mono text-amber-300">e(−α, β) ↔ K</span>: pure VK constant
+                precomputed offline in F_p¹²
+              </span>
+              <span>
+                <span className="font-mono text-emerald-300">e(−vk_x, γ), e(−π_C, δ)</span>:
+                precomputed fixed-G₂ lines (0 G₂ ops)
+              </span>
+            </div>
+          </div>
+
+          {/* Four Engineering Techniques Cards */}
+          <div className="mt-6 grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-xl border border-slate-800 bg-[#0B1120] p-5">
+              <div className="font-mono text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                Technique 01 · 1 Final Exp
+              </div>
+              <div className="mt-1.5 text-sm font-semibold text-white">
+                Avoid 4 Separate Final Exps
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                All Miller loops share one accumulator <span className="font-mono">c⁻¹</span> and
+                verify a single witness equation{' '}
+                <span className="font-mono text-slate-200">f · w = c^λ_s</span> via one Frobenius
+                tail instead of 4× in-circuit final exponentiations.
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-amber-400/25 bg-[#0B1120] p-5">
+              <div className="font-mono text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                Technique 02 · Precompute K
+              </div>
+              <div className="mt-1.5 text-sm font-semibold text-white">
+                Eliminate e(−α, β) Miller Loop
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                Precomputing <span className="font-mono">K = f(−α, β)</span> drops all 91 β-line
+                evaluations &amp; α curve gates, cutting{' '}
+                <span className="font-mono text-amber-200">236,794</span> cells (
+                <span className="font-mono">2.61M -&gt; 2.37M</span>, ~1.14x faster).
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#0B1120] p-5">
+              <div className="font-mono text-[11px] font-bold uppercase tracking-wider text-indigo-300">
+                Technique 03 · Poly mod M(z)
+              </div>
+              <div className="mt-1.5 text-sm font-semibold text-white">
+                Schwartz-Zippel in F_p
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                Represents F_p¹² via{' '}
+                <span className="font-mono text-slate-200">M(X) = X¹² − 18X⁶ + 82</span> and checks
+                step quotients <span className="font-mono">Q(z)·M(z)</span> at one bound SecondPhase
+                challenge <span className="font-mono">z</span>.
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#0B1120] p-5">
+              <div className="font-mono text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                Technique 04 · Fixed &amp; Safe G₂
+              </div>
+              <div className="mt-1.5 text-sm font-semibold text-white">
+                0 Fixed-G₂ Ops + G₂[r] Guard
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                VK points γ, δ use precomputed lines while dynamic π_B passes the Lean-verified
+                63-bit endomorphism subgroup check in Phase 0.
+              </p>
+            </div>
+          </div>
+        </section>
+
         <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
           <div>
             <div className="text-xs font-semibold uppercase tracking-[0.18em] text-amber-300">
               Cryptographic Verification Console
             </div>
-            <h1 className="mt-1 text-2xl font-bold tracking-tight text-white sm:text-3xl">
+            <h2 className="mt-1 text-2xl font-bold tracking-tight text-white sm:text-3xl">
               Live Halo2 Pairing Prover, Relay &amp; Compact Ledger Inspector
-            </h1>
+            </h2>
           </div>
 
           <div className="inline-flex rounded-xl border border-slate-800 bg-[#0B1120] p-1">
