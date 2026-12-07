@@ -75,6 +75,10 @@ export interface RelayHeaderInput {
   blockNumber: number | string;
   stateRoot: string;
   attestationDigest: string;
+  attesterSignature: {
+    r: string | bigint;
+    s: string | bigint;
+  };
 }
 
 export interface RelayClaimInput {
@@ -257,9 +261,13 @@ export class KnightBridgeRelayer {
     const blockNum = BigInt(input.blockNumber);
     const rootBytes = hexToBytes32(input.stateRoot);
     const digestBytes = hexToBytes32(input.attestationDigest);
+    const sig = {
+      r: BigInt(input.attesterSignature.r),
+      s: BigInt(input.attesterSignature.s),
+    };
 
     if (this.mode === 'simulator' && this.sim) {
-      await this.sim.updateEthHeader(blockNum, rootBytes, digestBytes);
+      await this.sim.updateEthHeader(blockNum, rootBytes, digestBytes, sig);
       const txHash =
         '0x' +
         createHash('sha256')
@@ -278,7 +286,8 @@ export class KnightBridgeRelayer {
     const txData = await this.liveContract.callTx.updateEthHeader(
       blockNum,
       rootBytes,
-      digestBytes
+      digestBytes,
+      sig
     );
     return {
       txHash: txData.public.txId,

@@ -41,10 +41,17 @@ export function buildRelayerApp(relayer: KnightBridgeRelayer) {
 
   app.post('/api/relay/header', async (req: Request, res: Response) => {
     try {
-      const { blockNumber, stateRoot, attestationDigest } = req.body ?? {};
-      if (blockNumber === undefined || !stateRoot || !attestationDigest) {
+      const { blockNumber, stateRoot, attestationDigest, attesterSignature } = req.body ?? {};
+      if (
+        blockNumber === undefined ||
+        !stateRoot ||
+        !attestationDigest ||
+        !attesterSignature?.r ||
+        !attesterSignature?.s
+      ) {
         res.status(400).json({
-          error: 'Required fields: blockNumber, stateRoot, attestationDigest',
+          error:
+            'Required fields: blockNumber, stateRoot, attestationDigest, attesterSignature { r, s }',
         });
         return;
       }
@@ -52,6 +59,7 @@ export function buildRelayerApp(relayer: KnightBridgeRelayer) {
         blockNumber,
         stateRoot,
         attestationDigest,
+        attesterSignature,
       });
       res.json(receipt);
     } catch (err: any) {

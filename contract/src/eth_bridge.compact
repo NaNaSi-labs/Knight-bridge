@@ -21,30 +21,55 @@ export struct NullifierPreimage {
   blockNumber: Uint<64>;
 }
 
+export struct HeaderAttestationMessage {
+  domain: Bytes<32>;
+  blockNumber: Uint<64>;
+  stateRoot: Bytes<32>;
+  attestationDigest: Bytes<32>;
+}
+
 // Public Midnight Ledger 9 state
+export sealed ledger proverAttesterPublicKey: Secp256k1Point;
 export ledger anchoredHeaders: Map<Uint<64>, Bytes<32>>;
 export ledger headerAttestations: Map<Uint<64>, Bytes<32>>;
 export ledger latestBlockNumber: Uint<64>;
 export ledger spentNullifiers: Set<Bytes<32>>;
 export ledger verifiedClaimsCount: Counter;
 
-constructor() {
+constructor(attesterPk: Secp256k1Point) {
+  const pubPk = disclose(attesterPk);
+  assert(pubPk != default<Secp256k1Point>, "Attester public key cannot be identity");
+  proverAttesterPublicKey = pubPk;
   latestBlockNumber = 0;
 }
 
-/// Anchors a verified Ethereum consensus stateRoot (backed by BN254 pairing attestation)
-/// onto Midnight public ledger state. Rejects duplicate or stale (<= latest) blocks.
+/// Anchors a verified Ethereum consensus stateRoot onto Midnight public ledger state
+/// ONLY if signed over `keccak256(HeaderAttestationMessage)` by the sealed Halo2 prover attester key.
+/// Rejects duplicate, stale (<= latest), or unauthenticated header updates.
 export circuit updateEthHeader(
   blockNumber: Uint<64>,
   stateRoot: Bytes<32>,
-  attestationDigest: Bytes<32>
+  attestationDigest: Bytes<32>,
+  attesterSignature: Secp256k1EcdsaSignature
 ): [] {
   const pubBlock = disclose(blockNumber);
   const pubRoot = disclose(stateRoot);
   const pubDigest = disclose(attestationDigest);
+  const pubSig = disclose(attesterSignature);
 
   assert(!anchoredHeaders.member(pubBlock), "Duplicate block number");
   assert(pubBlock > latestBlockNumber, "Stale block number");
+
+  const msgHash = keccak256<HeaderAttestationMessage>(HeaderAttestationMessage {
+    domain: pad(32, "knight-bridge:eth-header:v1"),
+    blockNumber: pubBlock,
+    stateRoot: pubRoot,
+    attestationDigest: pubDigest
+  });
+  assert(
+    secp256k1EcdsaVerify(msgHash, pubSig, proverAttesterPublicKey),
+    "Invalid prover secp256k1 attestation signature"
+  );
 
   anchoredHeaders.insert(pubBlock, pubRoot);
   headerAttestations.insert(pubBlock, pubDigest);

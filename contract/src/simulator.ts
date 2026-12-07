@@ -33,17 +33,22 @@ export class EthBridgeSimulator {
     this.privateState = privateState;
   }
 
-  static async create(): Promise<EthBridgeSimulator> {
+  static async create(attesterPk?: compactRuntime.Secp256k1Point): Promise<EthBridgeSimulator> {
     const contract = new Contract<EthBridgePrivateState>({});
     const contractAddress = compactRuntime.sampleContractAddress();
     const coinPublicKey: compactRuntime.EncodedCoinPublicKey = {
       bytes: new Uint8Array(32).fill(7),
     };
+    const resolvedPk =
+      attesterPk ??
+      compactRuntime.secp256k1MulGenerator(
+        BigInt('0x4f3edf983ac636a65a842ce7c78d9aa706d3b113bce9c46f30d7d21715b23b1d')
+      );
     const ctorCtx = compactRuntime.createConstructorContext<EthBridgePrivateState>(
       {},
       coinPublicKey
     );
-    const ctorRes = await contract.initialState(ctorCtx);
+    const ctorRes = await contract.initialState(ctorCtx, resolvedPk);
     return new EthBridgeSimulator(
       contract,
       contractAddress,
@@ -60,7 +65,8 @@ export class EthBridgeSimulator {
   async updateEthHeader(
     blockNumber: bigint,
     stateRoot: Uint8Array,
-    attestationDigest: Uint8Array
+    attestationDigest: Uint8Array,
+    attesterSignature: { r: bigint; s: bigint }
   ): Promise<void> {
     const ctx = compactRuntime.createCircuitContext<EthBridgePrivateState>({
       circuitId: 'updateEthHeader',
@@ -73,7 +79,8 @@ export class EthBridgeSimulator {
       ctx,
       blockNumber,
       stateRoot,
-      attestationDigest
+      attestationDigest,
+      attesterSignature
     );
     this.state = res.context.callContext.currentQueryContext.state;
   }

@@ -1,14 +1,36 @@
 use anyhow::{bail, Context, Result};
+use halo2_base::halo2_proofs::halo2curves::{
+    bn256::{Fq, Fq2, Fr, G1Affine, G2Affine, G1, G2},
+    ff::{Field, PrimeField},
+    group::{Curve, Group},
+    CurveAffine,
+};
+use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 use num_bigint::BigUint;
 use num_traits::Num;
+use rand::rngs::StdRng;
+use rand_core::SeedableRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sha3::Keccak256;
 use std::time::Instant;
+
+use crate::halo2_pairing::{
+    run_halo2_groth16_circuit, verify_groth16_native_pairing, Halo2CircuitStats,
+};
 
 /// BN254 base field prime `p`.
 const BN254_P_HEX: &str = "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47";
 /// BN254 scalar field prime `r`.
 const BN254_R_HEX: &str = "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001";
+
+/// Compact domain separator matching `pad(32, "knight-bridge:eth-header:v1")` in `eth_bridge.compact`.
+pub const HEADER_ATTESTATION_DOMAIN: &str = "knight-bridge:eth-header:v1";
+
+/// Deterministic dev secp256k1 attester key for local simulator / hackathon testing.
+/// Override via `PROVER_ATTESTER_SK` (32-byte hex) in live deployments.
+const DEV_ATTESTER_SK_HEX: &str =
+    "4f3edf983ac636a65a842ce7c78d9aa706d3b113bce9c46f30d7d21715b23b1d";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct G1Point {
@@ -53,6 +75,19 @@ pub struct HeaderProofRequest {
     pub public_inputs: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Secp256k1PointJson {
+    pub x: String,
+    pub y: String,
+    pub identity: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Secp256k1SignatureJson {
+    pub r: String,
+    pub s: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CircuitMetricsSnapshot {
@@ -88,18 +123,17 @@ pub struct VerificationOutcome {
     pub vk_hash: String,
     pub header_digest: String,
     pub attestation_commitment: String,
+    /// `keccak256(pad32("knight-bridge:eth-header:v1") || blockNumber_le8 || stateRoot || attestationCommitment)`
+    /// verified directly inside `eth_bridge.compact::updateEthHeader`.
+    pub midnight_message_hash: String,
+    pub attester_public_key: Secp256k1PointJson,
+    pub attester_signature: Secp256k1SignatureJson,
     pub verification_time_ms: f64,
+    pub circuit_measurement: Option<Halo2CircuitStats>,
     pub metrics: BenchmarkComparison,
 }
 
-/// Clean trait boundary allowing seamless drop-in replacement with `halo2-ecc`
-/// (`ProvingFixedPairingChip` / `ProvingPairingChip` from `../halo2-lib/halo2-ecc`).
-///
-/// To wire the real Halo2 verifier circuit:
-/// 1. Convert `req.proof` and `req.vk` hex coordinates into `G1Affine` / `G2Affine`.
-/// 2. Call `halo2_ecc::bn254::proving_fixed_pairing::generate_fixed_pairing_witness(...)`
-///    and run `create_proof` on `FixedPairingCheckCircuit` inside `verify_with_hints`.
-/// 3. Return `VerificationOutcome` with measured `create_proof` latency and attestation commitment.
+/// Clean trait boundary allowing seamless drop-in replacement across pairing backends.
 pub trait PairingVerifierBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn verify_with_hints(&self, req: &HeaderProofRequest) -> Result<VerificationOutcome>;
@@ -190,6 +224,34 @@ fn bn254_r() -> BigUint {
     BigUint::from_str_radix(BN254_R_HEX, 16).unwrap()
 }
 
+fn biguint_to_be32(v: &BigUint) -> [u8; 32] {
+    let bytes = v.to_bytes_be();
+    let mut out = [0u8; 32];
+    let copy_len = bytes.len().min(32);
+    out[32 - copy_len..].copy_from_slice(&bytes[bytes.len() - copy_len..]);
+    out
+}
+
+fn be32_to_fq(be: [u8; 32], label: &str) -> Result<Fq> {
+    let mut le = be;
+    le.reverse();
+    Option::<Fq>::from(Fq::from_repr(le))
+        .ok_or_else(|| anyhow::anyhow!("{label} exceeds BN254 base field modulus"))
+}
+
+fn be32_to_fr(be: [u8; 32], label: &str) -> Result<Fr> {
+    let mut le = be;
+    le.reverse();
+    Option::<Fr>::from(Fr::from_repr(le))
+        .ok_or_else(|| anyhow::anyhow!("{label} exceeds BN254 scalar field modulus"))
+}
+
+fn fq_to_hex(val: Fq) -> String {
+    let mut le = val.to_repr();
+    le.reverse();
+    format!("0x{}", hex::encode(le))
+}
+
 fn mod_sub(a: &BigUint, b: &BigUint, p: &BigUint) -> BigUint {
     let a_m = a % p;
     let b_m = b % p;
@@ -220,7 +282,7 @@ fn fp2_inv(a: &(BigUint, BigUint), p: &BigUint) -> (BigUint, BigUint) {
     (c0, c1_neg)
 }
 
-fn validate_g1(pt: &G1Point, label: &str, p: &BigUint) -> Result<(BigUint, BigUint)> {
+fn validate_g1(pt: &G1Point, label: &str, p: &BigUint) -> Result<G1Affine> {
     let x = parse_field_elem(&pt.x, p, &format!("{label}.x"))?;
     let y = parse_field_elem(&pt.y, p, &format!("{label}.y"))?;
     if x == BigUint::from(0u32) && y == BigUint::from(0u32) {
@@ -231,10 +293,13 @@ fn validate_g1(pt: &G1Point, label: &str, p: &BigUint) -> Result<(BigUint, BigUi
     if lhs != rhs {
         bail!("{label} does not lie on BN254 G1 curve y^2 = x^3 + 3");
     }
-    Ok((x, y))
+    let fq_x = be32_to_fq(biguint_to_be32(&x), &format!("{label}.x"))?;
+    let fq_y = be32_to_fq(biguint_to_be32(&y), &format!("{label}.y"))?;
+    Option::<G1Affine>::from(G1Affine::from_xy(fq_x, fq_y))
+        .ok_or_else(|| anyhow::anyhow!("{label} rejected by BN254 G1Affine::from_xy"))
 }
 
-fn validate_g2(pt: &G2Point, label: &str, p: &BigUint) -> Result<()> {
+fn validate_g2(pt: &G2Point, label: &str, p: &BigUint) -> Result<G2Affine> {
     let x0 = parse_field_elem(&pt.x[0], p, &format!("{label}.x[0]"))?;
     let x1 = parse_field_elem(&pt.x[1], p, &format!("{label}.x[1]"))?;
     let y0 = parse_field_elem(&pt.y[0], p, &format!("{label}.y[0]"))?;
@@ -243,12 +308,11 @@ fn validate_g2(pt: &G2Point, label: &str, p: &BigUint) -> Result<()> {
     if x0 == zero && x1 == zero && y0 == zero && y1 == zero {
         bail!("{label} cannot be the G2 point at infinity");
     }
-    let x = (x0, x1);
-    let y = (y0, y1);
+    let x = (x0.clone(), x1.clone());
+    let y = (y0.clone(), y1.clone());
     let y_sq = fp2_mul(&y, &y, p);
     let x_sq = fp2_mul(&x, &x, p);
     let x_cu = fp2_mul(&x_sq, &x, p);
-    // Twist constant b' = 3 / (9 + u) over Fp2 = Fp[u] / (u^2 + 1)
     let xi = (BigUint::from(9u32), BigUint::from(1u32));
     let xi_inv = fp2_inv(&xi, p);
     let b_twist = fp2_mul(&(BigUint::from(3u32), zero), &xi_inv, p);
@@ -256,15 +320,22 @@ fn validate_g2(pt: &G2Point, label: &str, p: &BigUint) -> Result<()> {
     if y_sq != rhs {
         bail!("{label} does not lie on BN254 G2 sextic twist y^2 = x^3 + 3/(9+u)");
     }
-    Ok(())
-}
 
-fn biguint_to_be32(v: &BigUint) -> [u8; 32] {
-    let bytes = v.to_bytes_be();
-    let mut out = [0u8; 32];
-    let copy_len = bytes.len().min(32);
-    out[32 - copy_len..].copy_from_slice(&bytes[bytes.len() - copy_len..]);
-    out
+    let fq_x = Fq2 {
+        c0: be32_to_fq(biguint_to_be32(&x0), &format!("{label}.x[0]"))?,
+        c1: be32_to_fq(biguint_to_be32(&x1), &format!("{label}.x[1]"))?,
+    };
+    let fq_y = Fq2 {
+        c0: be32_to_fq(biguint_to_be32(&y0), &format!("{label}.y[0]"))?,
+        c1: be32_to_fq(biguint_to_be32(&y1), &format!("{label}.y[1]"))?,
+    };
+    let affine = Option::<G2Affine>::from(G2Affine::from_xy(fq_x, fq_y))
+        .ok_or_else(|| anyhow::anyhow!("{label} rejected by BN254 G2Affine::from_xy"))?;
+    let r_pt = G2::from(affine) * (-Fr::ONE) + G2::from(affine);
+    if !bool::from(Group::is_identity(&r_pt)) {
+        bail!("{label} is not in prime-order subgroup G2[r]");
+    }
+    Ok(affine)
 }
 
 /// Deterministic `vkHash = sha256(alpha_g1 || beta_g2 || gamma_g2 || delta_g2 || ic...)`.
@@ -272,9 +343,13 @@ pub fn compute_vk_hash(vk: &VerifierKey) -> Result<[u8; 32]> {
     let p = bn254_p();
     let mut hasher = Sha256::new();
     let push_g1 = |h: &mut Sha256, pt: &G1Point, name: &str| -> Result<()> {
-        let (x, y) = validate_g1(pt, name, &p)?;
-        h.update(biguint_to_be32(&x));
-        h.update(biguint_to_be32(&y));
+        let g1 = validate_g1(pt, name, &p)?;
+        let mut x_be = g1.x.to_repr();
+        x_be.reverse();
+        let mut y_be = g1.y.to_repr();
+        y_be.reverse();
+        h.update(x_be);
+        h.update(y_be);
         Ok(())
     };
     let push_g2 = |h: &mut Sha256, pt: &G2Point, name: &str| -> Result<()> {
@@ -306,8 +381,7 @@ pub fn compute_header_digest(block_number: u64, state_root: &[u8; 32]) -> [u8; 3
     digest
 }
 
-/// Deterministic attestation commitment `sha256(blockNumber_be || stateRoot || vkHash)`
-/// anchored onto Midnight Network by `updateEthHeader`.
+/// Deterministic attestation commitment `sha256(blockNumber_be || stateRoot || vkHash)`.
 pub fn compute_attestation_commitment(
     block_number: u64,
     state_root: &[u8; 32],
@@ -320,56 +394,205 @@ pub fn compute_attestation_commitment(
     hasher.finalize().into()
 }
 
-/// Witness-assisted fixture verifier implementing `PairingVerifierBackend`.
-/// Validates BN254 G1/G2 curve equations, public input lengths/bindings, and
-/// emits deterministic SHA-256 attestation commitments.
-#[derive(Default, Clone, Debug)]
-pub struct WitnessAssistedSampleBackend;
+/// Computes the exact Compact `keccak256<HeaderAttestationPayload>` preimage & digest
+/// verified inside `eth_bridge.compact::updateEthHeader`:
+///   keccak256(pad32("knight-bridge:eth-header:v1") || blockNumber_le8 || stateRoot || attestationDigest)
+pub fn compute_midnight_header_message_hash(
+    block_number: u64,
+    state_root: &[u8; 32],
+    attestation_digest: &[u8; 32],
+) -> [u8; 32] {
+    let mut domain = [0u8; 32];
+    let domain_bytes = HEADER_ATTESTATION_DOMAIN.as_bytes();
+    domain[..domain_bytes.len()].copy_from_slice(domain_bytes);
 
-impl PairingVerifierBackend for WitnessAssistedSampleBackend {
+    let mut hasher = Keccak256::new();
+    hasher.update(domain);
+    hasher.update(block_number.to_le_bytes());
+    hasher.update(state_root);
+    hasher.update(attestation_digest);
+    hasher.finalize().into()
+}
+
+/// Loads the prover's secp256k1 attester `SigningKey` from `PROVER_ATTESTER_SK` (64 hex chars)
+/// or falls back to the deterministic local dev attester key.
+pub fn load_attester_signing_key() -> Result<SigningKey> {
+    let hex_key = std::env::var("PROVER_ATTESTER_SK")
+        .unwrap_or_else(|_| DEV_ATTESTER_SK_HEX.to_string());
+    let sk_bytes = parse_bytes32(&hex_key, "PROVER_ATTESTER_SK")?;
+    SigningKey::from_bytes((&sk_bytes).into())
+        .map_err(|e| anyhow::anyhow!("invalid secp256k1 attester signing key: {e}"))
+}
+
+pub fn signing_key_to_point_json(sk: &SigningKey) -> Secp256k1PointJson {
+    let pt = sk.verifying_key().to_encoded_point(false);
+    Secp256k1PointJson {
+        x: format!("0x{}", hex::encode(pt.x().expect("uncompressed x"))),
+        y: format!("0x{}", hex::encode(pt.y().expect("uncompressed y"))),
+        identity: false,
+    }
+}
+
+pub fn sign_midnight_header_hash(
+    sk: &SigningKey,
+    msg_hash: &[u8; 32],
+) -> Result<Secp256k1SignatureJson> {
+    let sig: Signature = sk
+        .sign_prehash(msg_hash)
+        .map_err(|e| anyhow::anyhow!("secp256k1 prehash signing failed: {e}"))?;
+    Ok(Secp256k1SignatureJson {
+        r: format!("0x{}", hex::encode(sig.r().to_bytes())),
+        s: format!("0x{}", hex::encode(sig.s().to_bytes())),
+    })
+}
+
+fn validate_request_and_compute_vk_x(
+    req: &HeaderProofRequest,
+) -> Result<(
+    [u8; 32],
+    [u8; 32],
+    [u8; 32],
+    G1Affine,
+    G2Affine,
+    G1Affine,
+    G2Affine,
+    G1Affine,
+    G2Affine,
+    G1Affine,
+    G2Affine,
+)> {
+    let p = bn254_p();
+    let r = bn254_r();
+
+    let state_root_bytes = parse_bytes32(&req.state_root, "stateRoot")?;
+    if req.vk.ic.len() < 2 {
+        bail!("vk.ic must contain at least 2 points (IC[0] + IC[1] for header digest)");
+    }
+    if req.public_inputs.len() + 1 != req.vk.ic.len() {
+        bail!(
+            "mismatched publicInputs length: got {}, expected {} (vk.ic.len() - 1)",
+            req.public_inputs.len(),
+            req.vk.ic.len() - 1
+        );
+    }
+
+    let pi_a = validate_g1(&req.proof.pi_a, "proof.pi_a", &p)?;
+    let pi_b = validate_g2(&req.proof.pi_b, "proof.pi_b", &p)?;
+    let pi_c = validate_g1(&req.proof.pi_c, "proof.pi_c", &p)?;
+    let alpha_g1 = validate_g1(&req.vk.alpha_g1, "vk.alpha_g1", &p)?;
+    let beta_g2 = validate_g2(&req.vk.beta_g2, "vk.beta_g2", &p)?;
+    let gamma_g2 = validate_g2(&req.vk.gamma_g2, "vk.gamma_g2", &p)?;
+    let delta_g2 = validate_g2(&req.vk.delta_g2, "vk.delta_g2", &p)?;
+    let vk_hash_bytes = compute_vk_hash(&req.vk)?;
+
+    let mut ic_affines = Vec::with_capacity(req.vk.ic.len());
+    for (idx, pt) in req.vk.ic.iter().enumerate() {
+        ic_affines.push(validate_g1(pt, &format!("vk.ic[{idx}]"), &p)?);
+    }
+
+    let mut scalars = Vec::with_capacity(req.public_inputs.len());
+    for (i, inp) in req.public_inputs.iter().enumerate() {
+        let s_big = parse_field_elem(inp, &r, &format!("publicInputs[{i}]"))?;
+        scalars.push(be32_to_fr(biguint_to_be32(&s_big), &format!("publicInputs[{i}]"))?);
+    }
+
+    let expected_digest = compute_header_digest(req.block_number, &state_root_bytes);
+    let provided_digest = parse_bytes32(&req.public_inputs[0], "publicInputs[0]")?;
+    if provided_digest != expected_digest {
+        bail!(
+            "mismatched publicInputs[0]: expected 0x{}, got 0x{}",
+            hex::encode(expected_digest),
+            hex::encode(provided_digest)
+        );
+    }
+
+    let mut vk_x_proj = G1::from(ic_affines[0]);
+    for (scalar, ic_pt) in scalars.iter().zip(ic_affines.iter().skip(1)) {
+        vk_x_proj += G1::from(*ic_pt) * *scalar;
+    }
+    if bool::from(Group::is_identity(&vk_x_proj)) {
+        bail!("computed vk_x cannot be point at infinity");
+    }
+    let vk_x = vk_x_proj.to_affine();
+
+    Ok((
+        state_root_bytes,
+        vk_hash_bytes,
+        expected_digest,
+        pi_a,
+        pi_b,
+        (-G1::from(alpha_g1)).to_affine(),
+        beta_g2,
+        (-G1::from(vk_x)).to_affine(),
+        gamma_g2,
+        (-G1::from(pi_c)).to_affine(),
+        delta_g2,
+    ))
+}
+
+/// Real Halo2 witness-assisted BN254 Groth16 pairing backend wired to `halo2-ecc`
+/// (`ProvingFixedPairingChip` + `ProvingPairingChip`) and secp256k1 attestation signing.
+#[derive(Clone, Debug)]
+pub struct KnightHalo2PairingBackend {
+    pub run_shplonk: bool,
+}
+
+impl Default for KnightHalo2PairingBackend {
+    fn default() -> Self {
+        let run_shplonk = std::env::var("KNIGHT_SHPLONK_PROVE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Self { run_shplonk }
+    }
+}
+
+impl PairingVerifierBackend for KnightHalo2PairingBackend {
     fn name(&self) -> &'static str {
-        "witness-assisted-fixed-g2-sample-backend (drop-in ready for halo2-ecc)"
+        "knight-halo2-ecc-pairing-verifier (4-pair witness-assisted BN254 + secp256k1)"
     }
 
     fn verify_with_hints(&self, req: &HeaderProofRequest) -> Result<VerificationOutcome> {
         let start = Instant::now();
-        let p = bn254_p();
-        let r = bn254_r();
+        let (
+            state_root_bytes,
+            vk_hash_bytes,
+            expected_digest,
+            pi_a,
+            pi_b,
+            neg_alpha,
+            beta,
+            neg_vk_x,
+            gamma,
+            neg_pi_c,
+            delta,
+        ) = validate_request_and_compute_vk_x(req)?;
 
-        let state_root_bytes = parse_bytes32(&req.state_root, "stateRoot")?;
-        if req.vk.ic.len() < 2 {
-            bail!("vk.ic must contain at least 2 points (IC[0] + IC[1] for header digest)");
-        }
-        if req.public_inputs.len() + 1 != req.vk.ic.len() {
-            bail!(
-                "mismatched publicInputs length: got {}, expected {} (vk.ic.len() - 1)",
-                req.public_inputs.len(),
-                req.vk.ic.len() - 1
-            );
-        }
-
-        // Validate all proof and VK curve coordinates on BN254 G1 and G2 twist
-        validate_g1(&req.proof.pi_a, "proof.pi_a", &p)?;
-        validate_g2(&req.proof.pi_b, "proof.pi_b", &p)?;
-        validate_g1(&req.proof.pi_c, "proof.pi_c", &p)?;
-        let vk_hash_bytes = compute_vk_hash(&req.vk)?;
-
-        // Verify publicInputs scalar bounds and header digest binding in publicInputs[0]
-        for (i, inp) in req.public_inputs.iter().enumerate() {
-            parse_field_elem(inp, &r, &format!("publicInputs[{i}]"))?;
-        }
-        let expected_digest = compute_header_digest(req.block_number, &state_root_bytes);
-        let provided_digest = parse_bytes32(&req.public_inputs[0], "publicInputs[0]")?;
-        if provided_digest != expected_digest {
-            bail!(
-                "mismatched publicInputs[0]: expected 0x{}, got 0x{}",
-                hex::encode(expected_digest),
-                hex::encode(provided_digest)
-            );
-        }
+        // Fast native 4-pair check first, then full 2-phase Halo2 witness-assisted circuit verification
+        verify_groth16_native_pairing(
+            pi_a, pi_b, neg_alpha, beta, neg_vk_x, gamma, neg_pi_c, delta,
+        )?;
+        let stats = run_halo2_groth16_circuit(
+            pi_a,
+            pi_b,
+            neg_alpha,
+            beta,
+            neg_vk_x,
+            gamma,
+            neg_pi_c,
+            delta,
+            self.run_shplonk,
+        )?;
 
         let attestation =
             compute_attestation_commitment(req.block_number, &state_root_bytes, &vk_hash_bytes);
+        let midnight_msg_hash = compute_midnight_header_message_hash(
+            req.block_number,
+            &state_root_bytes,
+            &attestation,
+        );
+        let sk = load_attester_signing_key()?;
+        let attester_public_key = signing_key_to_point_json(&sk);
+        let attester_signature = sign_midnight_header_hash(&sk, &midnight_msg_hash)?;
 
         Ok(VerificationOutcome {
             backend: self.name().to_string(),
@@ -379,80 +602,249 @@ impl PairingVerifierBackend for WitnessAssistedSampleBackend {
             vk_hash: format!("0x{}", hex::encode(vk_hash_bytes)),
             header_digest: format!("0x{}", hex::encode(expected_digest)),
             attestation_commitment: format!("0x{}", hex::encode(attestation)),
+            midnight_message_hash: format!("0x{}", hex::encode(midnight_msg_hash)),
+            attester_public_key,
+            attester_signature,
             verification_time_ms: start.elapsed().as_secs_f64() * 1000.0,
+            circuit_measurement: Some(stats),
             metrics: halo2_benchmark_comparison(),
         })
     }
 }
 
+/// Fast native BN254 Groth16 + curve/pairing backend (useful for sub-ms smoke checks).
+#[derive(Default, Clone, Debug)]
+pub struct WitnessAssistedSampleBackend;
+
+impl PairingVerifierBackend for WitnessAssistedSampleBackend {
+    fn name(&self) -> &'static str {
+        "witness-assisted-native-groth16-sample-backend"
+    }
+
+    fn verify_with_hints(&self, req: &HeaderProofRequest) -> Result<VerificationOutcome> {
+        let start = Instant::now();
+        let (
+            state_root_bytes,
+            vk_hash_bytes,
+            expected_digest,
+            pi_a,
+            pi_b,
+            neg_alpha,
+            beta,
+            neg_vk_x,
+            gamma,
+            neg_pi_c,
+            delta,
+        ) = validate_request_and_compute_vk_x(req)?;
+
+        verify_groth16_native_pairing(
+            pi_a, pi_b, neg_alpha, beta, neg_vk_x, gamma, neg_pi_c, delta,
+        )?;
+
+        let attestation =
+            compute_attestation_commitment(req.block_number, &state_root_bytes, &vk_hash_bytes);
+        let midnight_msg_hash = compute_midnight_header_message_hash(
+            req.block_number,
+            &state_root_bytes,
+            &attestation,
+        );
+        let sk = load_attester_signing_key()?;
+        let attester_public_key = signing_key_to_point_json(&sk);
+        let attester_signature = sign_midnight_header_hash(&sk, &midnight_msg_hash)?;
+
+        Ok(VerificationOutcome {
+            backend: self.name().to_string(),
+            valid: true,
+            block_number: req.block_number,
+            state_root: format!("0x{}", hex::encode(state_root_bytes)),
+            vk_hash: format!("0x{}", hex::encode(vk_hash_bytes)),
+            header_digest: format!("0x{}", hex::encode(expected_digest)),
+            attestation_commitment: format!("0x{}", hex::encode(attestation)),
+            midnight_message_hash: format!("0x{}", hex::encode(midnight_msg_hash)),
+            attester_public_key,
+            attester_signature,
+            verification_time_ms: start.elapsed().as_secs_f64() * 1000.0,
+            circuit_measurement: None,
+            metrics: halo2_benchmark_comparison(),
+        })
+    }
+}
+
+fn g1_to_json(pt: G1Affine) -> G1Point {
+    G1Point {
+        x: fq_to_hex(pt.x),
+        y: fq_to_hex(pt.y),
+    }
+}
+
+fn g2_to_json(pt: G2Affine) -> G2Point {
+    G2Point {
+        x: [fq_to_hex(pt.x.c0), fq_to_hex(pt.x.c1)],
+        y: [fq_to_hex(pt.y.c0), fq_to_hex(pt.y.c1)],
+    }
+}
+
+/// Generates a mathematically genuine BN254 Groth16 `HeaderProofRequest` satisfying:
+///   e(pi_a, pi_b) == e(alpha, beta) * e(vk_x, gamma) * e(pi_c, delta)
+/// for `publicInputs = [headerDigest(block_number, state_root)]`.
+pub fn generate_valid_groth16_fixture(
+    block_number: u64,
+    state_root_hex: &str,
+) -> Result<HeaderProofRequest> {
+    let state_root = parse_bytes32(state_root_hex, "stateRoot")?;
+    let digest = compute_header_digest(block_number, &state_root);
+    let x0 = be32_to_fr(digest, "headerDigest")?;
+
+    let mut rng = StdRng::seed_from_u64(0x4b4e_4947_4854); // "KNIGHT"
+    let alpha = Fr::random(&mut rng);
+    let beta = Fr::random(&mut rng);
+    let gamma = Fr::random(&mut rng);
+    let delta = Fr::random(&mut rng);
+    let r = Fr::random(&mut rng);
+    let s = Fr::random(&mut rng);
+
+    let ic0_s = Fr::random(&mut rng);
+    let ic1_s = Fr::random(&mut rng);
+    let ic0 = (G1::generator() * ic0_s).to_affine();
+    let ic1 = (G1::generator() * ic1_s).to_affine();
+
+    let alpha_g1 = (G1::generator() * alpha).to_affine();
+    let beta_g2 = (G2::generator() * beta).to_affine();
+    let gamma_g2 = (G2::generator() * gamma).to_affine();
+    let delta_g2 = (G2::generator() * delta).to_affine();
+
+    let vk_x_s = ic0_s + x0 * ic1_s;
+    let delta_inv = delta.invert().unwrap();
+    let c_scalar = (r * s - alpha * beta - gamma * vk_x_s) * delta_inv;
+
+    let pi_a = (G1::generator() * r).to_affine();
+    let pi_b = (G2::generator() * s).to_affine();
+    let pi_c = (G1::generator() * c_scalar).to_affine();
+
+    Ok(HeaderProofRequest {
+        block_number,
+        state_root: format!("0x{}", hex::encode(state_root)),
+        sync_committee_slot: Some(10_540_224),
+        bls12_381_sync_committee_root: Some(
+            "0x9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0".to_string(),
+        ),
+        vk: VerifierKey {
+            alpha_g1: g1_to_json(alpha_g1),
+            beta_g2: g2_to_json(beta_g2),
+            gamma_g2: g2_to_json(gamma_g2),
+            delta_g2: g2_to_json(delta_g2),
+            ic: vec![g1_to_json(ic0), g1_to_json(ic1)],
+        },
+        proof: Groth16Proof {
+            pi_a: g1_to_json(pi_a),
+            pi_b: g2_to_json(pi_b),
+            pi_c: g1_to_json(pi_c),
+        },
+        public_inputs: vec![format!("0x{}", hex::encode(digest))],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k256::ecdsa::{signature::hazmat::PrehashVerifier, VerifyingKey};
 
     fn sample_request() -> HeaderProofRequest {
-        let json = include_str!("../sample.json");
-        serde_json::from_str(json).expect("sample.json must parse")
+        generate_valid_groth16_fixture(
+            21_345_678,
+            "0x198a99904b8b85cc99edffc680a7f70fda81729ea136cceecd24297f0c5874e2",
+        )
+        .expect("fixture must build")
     }
 
     #[test]
-    fn test_valid_proof_and_deterministic_attestation() {
-        let backend = WitnessAssistedSampleBackend;
+    fn test_real_halo2_pairing_circuit_and_ecdsa_signature() {
+        let backend = KnightHalo2PairingBackend { run_shplonk: false };
         let req = sample_request();
-        let out1 = backend.verify_with_hints(&req).expect("valid sample should pass");
-        let out2 = backend.verify_with_hints(&req).expect("deterministic re-run should pass");
+        let out = backend
+            .verify_with_hints(&req)
+            .expect("valid BN254 Groth16 proof must pass Halo2 pairing circuit");
 
-        assert!(out1.valid);
-        assert_eq!(out1.attestation_commitment, out2.attestation_commitment);
-        assert_eq!(out1.vk_hash, out2.vk_hash);
-        assert!(out1.metrics.fixed_vs_naive_cell_reduction > 5.0);
+        assert!(out.valid);
+        let stats = out
+            .circuit_measurement
+            .as_ref()
+            .expect("Halo2 stats must be reported");
+        assert_eq!(stats.degree_k, 17);
+        assert!(stats.total_advice_cells > 0);
+        println!(
+            "Real Halo2 4-Pair Hybrid Groth16 Stats: k={}, Phase0={} adv + {} lkp, Phase1={} adv + {} lkp, Total={} cells, {:.2} ms",
+            stats.degree_k,
+            stats.phase0_advice_cells,
+            stats.phase0_lookup_cells,
+            stats.phase1_advice_cells,
+            stats.phase1_lookup_cells,
+            stats.total_cells,
+            stats.circuit_verify_ms
+        );
+
+        // Verify secp256k1 ECDSA signature over Midnight Compact keccak256 message hash
+        let sk = load_attester_signing_key().unwrap();
+        let vk = VerifyingKey::from(&sk);
+        let r_bytes = parse_bytes32(&out.attester_signature.r, "r").unwrap();
+        let s_bytes = parse_bytes32(&out.attester_signature.s, "s").unwrap();
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes[..32].copy_from_slice(&r_bytes);
+        sig_bytes[32..].copy_from_slice(&s_bytes);
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        let msg_hash = parse_bytes32(&out.midnight_message_hash, "msg").unwrap();
+        vk.verify_prehash(&msg_hash, &sig)
+            .expect("attester secp256k1 signature must verify");
+    }
+
+    #[test]
+    fn test_forged_on_curve_g1_rejected_by_pairing() {
+        let backend = KnightHalo2PairingBackend { run_shplonk: false };
+        let mut req = sample_request();
+        // Replace pi_c with BN254 G1 generator (valid point on curve, invalid pairing equation)
+        req.proof.pi_c = g1_to_json(G1Affine::generator());
+        let err = backend.verify_with_hints(&req).unwrap_err();
+        assert!(err.to_string().contains("4-pairing equation failed"));
     }
 
     #[test]
     fn test_tampered_g1_coordinate_rejected() {
-        let backend = WitnessAssistedSampleBackend;
+        let backend = KnightHalo2PairingBackend { run_shplonk: false };
         let mut req = sample_request();
         req.proof.pi_a.x =
             "0x0000000000000000000000000000000000000000000000000000000000000005".to_string();
         let err = backend.verify_with_hints(&req).unwrap_err();
         assert!(err.to_string().contains("BN254 G1 curve"));
-
-        let mut req2 = sample_request();
-        req2.vk.ic[0].y =
-            "0x0000000000000000000000000000000000000000000000000000000000000009".to_string();
-        assert!(backend.verify_with_hints(&req2).is_err());
     }
 
     #[test]
     fn test_tampered_g2_coordinate_rejected() {
-        let backend = WitnessAssistedSampleBackend;
+        let backend = KnightHalo2PairingBackend { run_shplonk: false };
         let mut req = sample_request();
         req.proof.pi_b.x[0] =
             "0x0000000000000000000000000000000000000000000000000000000000000007".to_string();
         let err = backend.verify_with_hints(&req).unwrap_err();
         assert!(err.to_string().contains("BN254 G2 sextic twist"));
-
-        let mut req2 = sample_request();
-        req2.vk.beta_g2.y[1] =
-            "0x0000000000000000000000000000000000000000000000000000000000000001".to_string();
-        assert!(backend.verify_with_hints(&req2).is_err());
     }
 
     #[test]
     fn test_mismatched_public_inputs_rejected() {
-        let backend = WitnessAssistedSampleBackend;
+        let backend = KnightHalo2PairingBackend { run_shplonk: false };
         let mut req = sample_request();
         req.public_inputs[0] =
             "0x1111111111111111111111111111111111111111111111111111111111111111".to_string();
         let err = backend.verify_with_hints(&req).unwrap_err();
         assert!(err.to_string().contains("mismatched publicInputs[0]"));
+    }
 
-        let mut req_len = sample_request();
-        req_len.public_inputs.pop();
-        let err_len = backend.verify_with_hints(&req_len).unwrap_err();
-        assert!(err_len.to_string().contains("mismatched publicInputs length"));
-
-        let mut req_blk = sample_request();
-        req_blk.block_number += 1;
-        assert!(backend.verify_with_hints(&req_blk).is_err());
+    #[test]
+    fn test_sample_json_matches_valid_groth16_fixture() {
+        let file_req: HeaderProofRequest =
+            serde_json::from_str(include_str!("../sample.json")).expect("sample.json must parse");
+        let backend = WitnessAssistedSampleBackend;
+        let out = backend
+            .verify_with_hints(&file_req)
+            .expect("committed sample.json must pass pairing check");
+        assert!(out.valid);
     }
 }

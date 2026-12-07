@@ -1,5 +1,6 @@
 use crate::verifier::{
-    halo2_benchmark_comparison, BenchmarkComparison, HeaderProofRequest, PairingVerifierBackend,
+    halo2_benchmark_comparison, load_attester_signing_key, signing_key_to_point_json,
+    BenchmarkComparison, HeaderProofRequest, PairingVerifierBackend, Secp256k1PointJson,
     VerificationOutcome,
 };
 use axum::{
@@ -30,9 +31,16 @@ struct BenchmarksResponse {
     sample_payload: HeaderProofRequest,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttesterKeyResponse {
+    attester_public_key: Secp256k1PointJson,
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/api/attester-key", get(get_attester_key))
         .route("/api/verify-pairing", post(verify_pairing))
         .route("/api/benchmarks", get(get_benchmarks))
         .with_state(state)
@@ -40,7 +48,25 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok", "service": "knight-bridge-prover-service" }))
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "knight-bridge-prover-service",
+        "backend": "knight-halo2-ecc-pairing-verifier"
+    }))
+}
+
+async fn get_attester_key() -> Result<Json<AttesterKeyResponse>, (StatusCode, Json<ErrorBody>)> {
+    let sk = load_attester_signing_key().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+    Ok(Json(AttesterKeyResponse {
+        attester_public_key: signing_key_to_point_json(&sk),
+    }))
 }
 
 async fn verify_pairing(

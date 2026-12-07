@@ -19,6 +19,20 @@ export interface BenchmarkComparison {
   dynamicVsNaiveSpeedup: number;
 }
 
+export interface Halo2CircuitStats {
+  degreeK: number;
+  phase0AdviceCells: number;
+  phase1AdviceCells: number;
+  phase0LookupCells: number;
+  phase1LookupCells: number;
+  totalAdviceCells: number;
+  totalLookupCells: number;
+  totalCells: number;
+  circuitVerifyMs: number;
+  mode: string;
+  shplonkProofBytes?: number | null;
+}
+
 export interface VerificationOutcome {
   backend: string;
   valid: boolean;
@@ -27,7 +41,18 @@ export interface VerificationOutcome {
   vkHash: string;
   headerDigest: string;
   attestationCommitment: string;
+  midnightMessageHash: string;
+  attesterPublicKey: {
+    x: string;
+    y: string;
+    identity: boolean;
+  };
+  attesterSignature: {
+    r: string;
+    s: string;
+  };
   verificationTimeMs: number;
+  circuitMeasurement?: Halo2CircuitStats | null;
   metrics: BenchmarkComparison;
 }
 

@@ -14,6 +14,10 @@ import { NodeZkConfigProvider } from '@midnightntwrk/midnight-js-node-zk-config-
 import { WalletFacade } from '@midnightntwrk/wallet-sdk-facade';
 import { HDWallet, Roles } from '@midnightntwrk/wallet-sdk-hd';
 import { Contract } from '../managed/eth_bridge/contract/index.js';
+import {
+  DEV_ATTESTER_SK_HEX,
+  secp256k1PublicKeyFromSecretHex,
+} from '../src/merkle.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -86,6 +90,14 @@ async function main() {
     wallet.submitTransaction(tx as any)
   );
 
+  const attesterPk = process.env.PROVER_ATTESTER_PK_X && process.env.PROVER_ATTESTER_PK_Y
+    ? {
+        x: BigInt(process.env.PROVER_ATTESTER_PK_X),
+        y: BigInt(process.env.PROVER_ATTESTER_PK_Y),
+        identity: false,
+      }
+    : secp256k1PublicKeyFromSecretHex(process.env.PROVER_ATTESTER_SK ?? DEV_ATTESTER_SK_HEX);
+
   const deployed = await deployContract(
     {
       privateStateProvider,
@@ -97,6 +109,7 @@ async function main() {
     } as any,
     {
       compiledContract,
+      args: [attesterPk],
       privateStateId: 'knight-bridge-state',
       initialPrivateState: {},
     } as any

@@ -137,6 +137,7 @@ export default function App() {
           blockNumber: verifyOutcome.blockNumber,
           stateRoot: verifyOutcome.stateRoot,
           attestationDigest: verifyOutcome.attestationCommitment,
+          attesterSignature: verifyOutcome.attesterSignature,
         }),
       });
       const data = await res.json();
@@ -323,11 +324,22 @@ export default function App() {
               {verifyOutcome && (
                 <div className="space-y-2 rounded-lg border border-indigo-500/30 bg-indigo-950/30 p-4 text-xs">
                   <div className="font-semibold text-indigo-200">
-                    Pairing Attestation Commitment Generated ({verifyOutcome.verificationTimeMs.toFixed(2)} ms)
+                    Halo2 Groth16 Pairing Verified + Secp256k1 Attestation Signed (
+                    {verifyOutcome.verificationTimeMs.toFixed(2)} ms)
                   </div>
                   <div className="font-mono text-slate-300 break-all">
                     attestationDigest: {verifyOutcome.attestationCommitment}
                   </div>
+                  <div className="font-mono text-slate-400 break-all">
+                    sig.r: {verifyOutcome.attesterSignature.r}
+                  </div>
+                  {verifyOutcome.circuitMeasurement && (
+                    <div className="font-mono text-emerald-300">
+                      Live Halo2 Circuit ({verifyOutcome.circuitMeasurement.mode}, k=
+                      {verifyOutcome.circuitMeasurement.degreeK}):{' '}
+                      {verifyOutcome.circuitMeasurement.totalCells.toLocaleString()} total cells
+                    </div>
+                  )}
                   <div className="font-mono text-slate-400 break-all">
                     vkHash: {verifyOutcome.vkHash}
                   </div>
