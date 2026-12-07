@@ -1,0 +1,32 @@
+{
+  "name": "@knight-bridge/contract",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "compile": "compact compile src/eth_bridge.compact managed/eth_bridge",
+    "compile:fast": "compact compile --skip-zk src/eth_bridge.compact managed/eth_bridge",
+    "test": "vitest run",
+    "deploy:preprod": "tsx scripts/deploy-preprod.ts"
+  },
+  "dependencies": {
+    "@midnightntwrk/compact-js": "^6.1.0",
+    "@midnightntwrk/compact-runtime": "^0.22.0",
+    "@midnightntwrk/ledger-v9": "^1.0.2",
+    "@midnightntwrk/midnight-js": "^6.0.0",
+    "@midnightntwrk/midnight-js-contracts": "^6.0.0",
+    "@midnightntwrk/midnight-js-http-client-proof-provider": "^6.0.0",
+    "@midnightntwrk/midnight-js-indexer-public-data-provider": "^6.0.0",
+    "@midnightntwrk/midnight-js-level-private-state-provider": "^6.0.0",
+    "@midnightntwrk/midnight-js-node-zk-config-provider": "^6.0.0",
+    "@midnightntwrk/midnight-js-types": "^6.0.0",
+    "@midnightntwrk/wallet-sdk-facade": "^5.0.1",
+    "@midnightntwrk/wallet-sdk-hd": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^2.1.0"
+  }
+}

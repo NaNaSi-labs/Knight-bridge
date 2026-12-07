@@ -1,0 +1,11 @@
+# Git ignores for knight-bridge monorepo
+target/
+node_modules/
+dist/
+build/
+.env
+.env.*
+!.env.example
+contract/managed/
+*.log
+.DS_Store

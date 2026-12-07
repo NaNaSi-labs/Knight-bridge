@@ -1,0 +1,20 @@
+[package]
+name = "prover-service"
+version = "0.1.0"
+edition = "2021"
+description = "Witness-assisted BN254 pairing prover service and CLI for knight-bridge (Ethereum -> Midnight Preprod)"
+
+[dependencies]
+anyhow = "1"
+axum = "0.7"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+num-bigint = "0.4"
+num-traits = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.5", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

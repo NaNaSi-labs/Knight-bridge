@@ -1,0 +1,75 @@
+{
+  "blockNumber": 21345678,
+  "stateRoot": "0x198a99904b8b85cc99edffc680a7f70fda81729ea136cceecd24297f0c5874e2",
+  "syncCommitteeSlot": 10540224,
+  "bls12381SyncCommitteeRoot": "0x9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0",
+  "vk": {
+    "alpha_g1": {
+      "x": "0x0000000000000000000000000000000000000000000000000000000000000001",
+      "y": "0x0000000000000000000000000000000000000000000000000000000000000002"
+    },
+    "beta_g2": {
+      "x": [
+        "0x1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed",
+        "0x198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2"
+      ],
+      "y": [
+        "0x12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa",
+        "0x090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b"
+      ]
+    },
+    "gamma_g2": {
+      "x": [
+        "0x27dc7234fd11d3e8c36c59277c3e6f149d5cd3cfa9a62aee49f8130962b4b3b9",
+        "0x203e205db4f19b37b60121b83a7333706db86431c6d835849957ed8c3928ad79"
+      ],
+      "y": [
+        "0x04bb53b8977e5f92a0bc372742c4830944a59b4fe6b1c0466e2a6dad122b5d2e",
+        "0x195e8aa5b7827463722b8c153931579d3505566b4edf48d498e185f0509de152"
+      ]
+    },
+    "delta_g2": {
+      "x": [
+        "0x06064e784db10e9051e52826e192715e8d7e478cb09a5e0012defa0694fbc7f5",
+        "0x1014772f57bb9742735191cd5dcfe4ebbc04156b6878a0a7c9824f32ffb66e85"
+      ],
+      "y": [
+        "0x058e1d5681b5b9e0074b0f9c8d2c68a069b920d74521e79765036d57666c5597",
+        "0x021e2335f3354bb7922ffcc2f38d3323dd9453ac49b55441452aeaca147711b2"
+      ]
+    },
+    "ic": [
+      {
+        "x": "0x030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd3",
+        "y": "0x15ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4"
+      },
+      {
+        "x": "0x0769bf9ac56bea3ff40232bcb1b6bd159315d84715b8e679f2d355961915abf0",
+        "y": "0x2ab799bee0489429554fdb7c8d086475319e63b40b9c5b57cdf1ff3dd9fe2261"
+      }
+    ]
+  },
+  "proof": {
+    "pi_a": {
+      "x": "0x06a7b64af8f414bcbeef455b1da5208c9b592b83ee6599824caa6d2ee9141a76",
+      "y": "0x08e74e438cee31ac104ce59b94e45fe98a97d8f8a6e75664ce88ef5a41e72fbc"
+    },
+    "pi_b": {
+      "x": [
+        "0x29dddbf86f6a2f47c38063a850ccc442131570e5084c45fd7709b4ddb436e22c",
+        "0x290668479e567ad5a2485a93f976d784206f66f690a18c3f5a6d85c29571236f"
+      ],
+      "y": [
+        "0x299f0af7f72b3a93ca7c3cc32443c83b05d041bd14276e5adca2546728bc37f7",
+        "0x1e74a4bf519c267a5b16431b2413b00402d4d3b670c9414b8efff5bee661a8f6"
+      ]
+    },
+    "pi_c": {
+      "x": "0x17c139df0efee0f766bc0204762b774362e4ded88953a39ce849a8a7fa163fa9",
+      "y": "0x01e0559bacb160664764a357af8a9fe70baa9258e0b959273ffc5718c6d4cc7c"
+    }
+  },
+  "publicInputs": [
+    "0x119f5d5f9552104207aceaaa13e3401daf33513889f664faa40b5c8a6391eb95"
+  ]
+}

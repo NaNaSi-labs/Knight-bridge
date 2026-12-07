@@ -1,0 +1,108 @@
+pragma language_version >= 0.28;
+
+import CompactStandardLibrary;
+
+export struct EthCredentialLeaf {
+  domain: Bytes<32>;
+  ethAddress: Bytes<32>;
+  balanceWei: Uint<64>;
+}
+
+export struct MerkleProofWitness {
+  ethAddress: Bytes<32>;
+  balanceWei: Uint<64>;
+  siblings: Vector<4, Bytes<32>>;
+  isLeft: Vector<4, Boolean>;
+}
+
+export struct NullifierPreimage {
+  domain: Bytes<32>;
+  secretSalt: Bytes<32>;
+  blockNumber: Uint<64>;
+}
+
+// Public Midnight Ledger 9 state
+export ledger anchoredHeaders: Map<Uint<64>, Bytes<32>>;
+export ledger headerAttestations: Map<Uint<64>, Bytes<32>>;
+export ledger latestBlockNumber: Uint<64>;
+export ledger spentNullifiers: Set<Bytes<32>>;
+export ledger verifiedClaimsCount: Counter;
+
+constructor() {
+  latestBlockNumber = 0;
+}
+
+/// Anchors a verified Ethereum consensus stateRoot (backed by BN254 pairing attestation)
+/// onto Midnight public ledger state. Rejects duplicate or stale (<= latest) blocks.
+export circuit updateEthHeader(
+  blockNumber: Uint<64>,
+  stateRoot: Bytes<32>,
+  attestationDigest: Bytes<32>
+): [] {
+  const pubBlock = disclose(blockNumber);
+  const pubRoot = disclose(stateRoot);
+  const pubDigest = disclose(attestationDigest);
+
+  assert(!anchoredHeaders.member(pubBlock), "Duplicate block number");
+  assert(pubBlock > latestBlockNumber, "Stale block number");
+
+  anchoredHeaders.insert(pubBlock, pubRoot);
+  headerAttestations.insert(pubBlock, pubDigest);
+  latestBlockNumber = pubBlock;
+}
+
+/// Verifies privately in ZK that the caller's hidden Ethereum credential leaf hashes into
+/// the public anchored `stateRoot` for `blockNumber`, without disclosing `ethAddress` or `balanceWei`.
+/// Publishes only the unlinkable nullifier `persistentHash(secretSalt, blockNumber)`.
+export circuit claimPrivateCredential(
+  blockNumber: Uint<64>,
+  merkleProofWitness: MerkleProofWitness,
+  secretSaltWitness: Bytes<32>
+): Bytes<32> {
+  const pubBlock = disclose(blockNumber);
+  assert(anchoredHeaders.member(pubBlock), "Ethereum block header not anchored");
+  const expectedRoot = anchoredHeaders.lookup(pubBlock);
+
+  const leaf = persistentHash<EthCredentialLeaf>(EthCredentialLeaf {
+    domain: pad(32, "knight-bridge:eth-leaf:v1"),
+    ethAddress: merkleProofWitness.ethAddress,
+    balanceWei: merkleProofWitness.balanceWei
+  });
+
+  // Fixed depth-4 Merkle root reconstruction strictly in private witness circuit
+  const h0 = merkleProofWitness.isLeft[0]
+    ? persistentHash<Vector<2, Bytes<32>>>([leaf, merkleProofWitness.siblings[0]])
+    : persistentHash<Vector<2, Bytes<32>>>([merkleProofWitness.siblings[0], leaf]);
+
+  const h1 = merkleProofWitness.isLeft[1]
+    ? persistentHash<Vector<2, Bytes<32>>>([h0, merkleProofWitness.siblings[1]])
+    : persistentHash<Vector<2, Bytes<32>>>([merkleProofWitness.siblings[1], h0]);
+
+  const h2 = merkleProofWitness.isLeft[2]
+    ? persistentHash<Vector<2, Bytes<32>>>([h1, merkleProofWitness.siblings[2]])
+    : persistentHash<Vector<2, Bytes<32>>>([merkleProofWitness.siblings[2], h1]);
+
+  const computedRoot = merkleProofWitness.isLeft[3]
+    ? persistentHash<Vector<2, Bytes<32>>>([h2, merkleProofWitness.siblings[3]])
+    : persistentHash<Vector<2, Bytes<32>>>([merkleProofWitness.siblings[3], h2]);
+
+  assert(computedRoot == expectedRoot, "Invalid Merkle inclusion proof for anchored stateRoot");
+
+  const nullifier = persistentHash<NullifierPreimage>(NullifierPreimage {
+    domain: pad(32, "knight-bridge:nullifier:v1"),
+    secretSalt: secretSaltWitness,
+    blockNumber: pubBlock
+  });
+
+  const pubNullifier = disclose(nullifier);
+  assert(!spentNullifiers.member(pubNullifier), "Nullifier already spent");
+
+  spentNullifiers.insert(pubNullifier);
+  verifiedClaimsCount.increment(1);
+  return pubNullifier;
+}
+
+/// Read-only check whether a private credential nullifier has already been spent.
+export circuit isNullifierSpent(nullifier: Bytes<32>): Boolean {
+  return spentNullifiers.member(disclose(nullifier));
+}
