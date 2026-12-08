@@ -5,11 +5,13 @@ import type {
   VerificationOutcome,
 } from '../types';
 import { KnightEmblem } from './KnightEmblem';
+import { fetchJsonSafe } from '../lib/api';
 
 interface MathTerminalProps {
   ledgerState: PublicLedgerSnapshot | null;
   fixtures: CredentialFixtureItem[];
   merkleRoot: string;
+  backendOffline?: boolean;
   laceStatus: string;
   onConnectLace: () => void;
   onRefreshLedger: () => Promise<void>;
@@ -20,6 +22,7 @@ export function MathTerminal({
   ledgerState,
   fixtures,
   merkleRoot,
+  backendOffline = false,
   laceStatus,
   onConnectLace,
   onRefreshLedger,
@@ -81,43 +84,38 @@ export function MathTerminal({
       } | null = null;
 
       // 1. Try relayer backend live Ethereum RPC fetch
-      try {
-        const res = await fetch('/api/live-eth-header');
-        if (res.ok) {
-          liveBlock = await res.json();
-        }
-      } catch {
-        // continue to browser direct RPC attempt
+      const relayerLive = await fetchJsonSafe<{
+        blockNumber: number;
+        stateRoot: string;
+        syncCommitteeSlot?: number;
+        bls12381SyncCommitteeRoot?: string;
+        source: string;
+      }>('/api/live-eth-header');
+      if (relayerLive.ok && relayerLive.data) {
+        liveBlock = relayerLive.data;
       }
 
-      // 2. Fallback: try direct browser JSON-RPC against publicnode if backend is sandboxed
+      // 2. Fallback: try direct browser JSON-RPC against publicnode (works on GitHub Pages too)
       if (!liveBlock) {
-        try {
-          const rpcRes = await fetch('https://ethereum-rpc.publicnode.com', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: AbortSignal.timeout(4500),
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 1,
-              method: 'eth_getBlockByNumber',
-              params: ['finalized', false],
-            }),
-          });
-          if (rpcRes.ok) {
-            const rpcJson = (await rpcRes.json()) as {
-              result?: { number: string; stateRoot: string };
-            };
-            if (rpcJson.result?.number && rpcJson.result?.stateRoot) {
-              liveBlock = {
-                blockNumber: Number(BigInt(rpcJson.result.number)),
-                stateRoot: rpcJson.result.stateRoot,
-                source: 'live-ethereum-browser-rpc',
-              };
-            }
-          }
-        } catch {
-          // continue to explicit error / dynamic snapshot fallback notice
+        const rpcRes = await fetchJsonSafe<{
+          result?: { number: string; stateRoot: string };
+        }>('https://ethereum-rpc.publicnode.com', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(4500),
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'eth_getBlockByNumber',
+            params: ['finalized', false],
+          }),
+        });
+        if (rpcRes.ok && rpcRes.data?.result?.number && rpcRes.data.result.stateRoot) {
+          liveBlock = {
+            blockNumber: Number(BigInt(rpcRes.data.result.number)),
+            stateRoot: rpcRes.data.result.stateRoot,
+            source: 'live-ethereum-browser-rpc',
+          };
         }
       }
 
@@ -135,7 +133,7 @@ export function MathTerminal({
         );
       }
 
-      const proofRes = await fetch('/api/generate-header-proof', {
+      const proofRes = await fetchJsonSafe<Record<string, unknown>>('/api/generate-header-proof', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -145,10 +143,23 @@ export function MathTerminal({
           bls12381SyncCommitteeRoot: liveBlock.bls12381SyncCommitteeRoot,
         }),
       });
-      const proofJson = await proofRes.json();
-      if (!proofRes.ok) throw new Error(proofJson.error ?? 'Failed to synthesize Groth16 proof');
+      if (!proofRes.ok || !proofRes.data) {
+        if (proofRes.isHtmlFallback || proofRes.status === 0) {
+          // On static GitHub Pages we still show the live Ethereum mainnet block fetched in-browser
+          setSamplePayload({
+            blockNumber: liveBlock.blockNumber,
+            stateRoot: liveBlock.stateRoot,
+            publicInputs: ['prover-service (:3001) offline — run scripts/dev.mjs locally'],
+          });
+          setPayloadSourceLabel(`Live Ethereum Finalized Header (${liveBlock.source} · Prover Offline)`);
+          throw new Error(
+            `Fetched live Ethereum finalized block #${liveBlock.blockNumber} (${liveBlock.source}), but Rust prover-service (:3001) is not running on static GitHub Pages. Run \`node scripts/dev.mjs\` locally to synthesize and verify the Halo2 BN254 Groth16 proof.`
+          );
+        }
+        throw new Error(proofRes.error ?? 'Failed to synthesize Groth16 proof');
+      }
 
-      setSamplePayload(proofJson);
+      setSamplePayload(proofRes.data);
       setPayloadSourceLabel(`Live Ethereum Finalized Header (${liveBlock.source})`);
     } catch (e: unknown) {
       setTab1Error(e instanceof Error ? e.message : String(e));
@@ -168,7 +179,7 @@ export function MathTerminal({
       const targetRoot =
         merkleRoot || '0x198a99904b8b85cc99edffc680a7f70fda81729ea136cceecd24297f0c5874e2';
 
-      const proofRes = await fetch('/api/generate-header-proof', {
+      const proofRes = await fetchJsonSafe<Record<string, unknown>>('/api/generate-header-proof', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -176,42 +187,44 @@ export function MathTerminal({
           stateRoot: targetRoot,
         }),
       });
-      const proofJson = await proofRes.json();
-      if (!proofRes.ok) {
-        // Fallback to static sample if prover endpoint unavailable
-        const benchRes = await fetch('/api/benchmarks');
-        if (!benchRes.ok) throw new Error(proofJson.error ?? 'prover-service unavailable');
-        const data = await benchRes.json();
-        setSamplePayload(data.samplePayload);
+      if (!proofRes.ok || !proofRes.data) {
+        if (proofRes.isHtmlFallback || proofRes.status === 0) {
+          throw new Error(
+            'Rust prover-service (:3001) is not connected on static GitHub Pages. Run `node scripts/dev.mjs` locally (`http://localhost:5173/terminal`) to generate and verify live Halo2 BN254 proofs.'
+          );
+        }
+        // Fallback to static sample if prover endpoint returned an application error
+        const benchRes = await fetchJsonSafe<{ samplePayload: Record<string, unknown> }>(
+          '/api/benchmarks'
+        );
+        if (!benchRes.ok || !benchRes.data?.samplePayload) {
+          throw new Error(proofRes.error ?? benchRes.error ?? 'prover-service unavailable');
+        }
+        setSamplePayload(benchRes.data.samplePayload);
         setPayloadSourceLabel('Static sample.json fallback');
         return;
       }
-      setSamplePayload(proofJson);
+      setSamplePayload(proofRes.data);
       setPayloadSourceLabel(`Fresh Randomized Groth16 Proof (Tab-2 Merkle Root · Block #${nextBlock})`);
     } catch (e: unknown) {
-      setTab1Error(
-        `Could not reach prover-service. Start prover-service on :3001. (${
-          e instanceof Error ? e.message : String(e)
-        })`
-      );
+      setTab1Error(e instanceof Error ? e.message : String(e));
     } finally {
       setTab1Busy(false);
     }
   };
 
   const handleVerifyPairing = async () => {
-    if (!samplePayload) return;
+    if (!samplePayload || !('proof' in samplePayload)) return;
     setTab1Error(null);
     setTab1Busy(true);
     try {
-      const res = await fetch('/api/verify-pairing', {
+      const res = await fetchJsonSafe<VerificationOutcome>('/api/verify-pairing', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(samplePayload),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? 'Verification failed');
-      setVerifyOutcome(data);
+      if (!res.ok || !res.data) throw new Error(res.error ?? 'Verification failed');
+      setVerifyOutcome(res.data);
     } catch (e: unknown) {
       setTab1Error(e instanceof Error ? e.message : String(e));
     } finally {
@@ -224,7 +237,13 @@ export function MathTerminal({
     setTab1Error(null);
     setTab1Busy(true);
     try {
-      const res = await fetch('/api/relay/header', {
+      const res = await fetchJsonSafe<{
+        txHash: string;
+        blockNumber: string;
+        stateRoot: string;
+        attestationDigest: string;
+        mode: string;
+      }>('/api/relay/header', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -234,9 +253,8 @@ export function MathTerminal({
           attesterSignature: verifyOutcome.attesterSignature,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? 'Header relay failed');
-      setRelayHeaderTx(data);
+      if (!res.ok || !res.data) throw new Error(res.error ?? 'Header relay failed');
+      setRelayHeaderTx(res.data);
       await onRefreshLedger();
     } catch (e: unknown) {
       setTab1Error(e instanceof Error ? e.message : String(e));
@@ -261,7 +279,13 @@ export function MathTerminal({
         (ledgerState?.latestBlockNumber && ledgerState.latestBlockNumber !== '0'
           ? ledgerState.latestBlockNumber
           : '21345678');
-      const res = await fetch('/api/relay/claim', {
+      const res = await fetchJsonSafe<{
+        txHash: string;
+        nullifier: string;
+        blockNumber: string;
+        verifiedClaimsCount: string;
+        mode: string;
+      }>('/api/relay/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -275,10 +299,9 @@ export function MathTerminal({
           },
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? 'Claim failed');
-      setClaimResult(data);
-      setNullifierQuery(data.nullifier);
+      if (!res.ok || !res.data) throw new Error(res.error ?? 'Claim failed');
+      setClaimResult(res.data);
+      setNullifierQuery(res.data.nullifier);
       await onRefreshLedger();
     } catch (e: unknown) {
       setTab2Error(e instanceof Error ? e.message : String(e));
@@ -535,6 +558,17 @@ export function MathTerminal({
           </div>
         </div>
 
+        {backendOffline && (
+          <div className="mb-6 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-xs text-amber-200">
+            <span className="font-semibold">Static Frontend Preview (GitHub Pages):</span>{' '}
+            Mathematical walkthrough, 7s <span className="font-mono">e(−α, β) ↦ K</span> toggle,
+            and direct Ethereum JSON-RPC block lookup run in-browser. Full Halo2 proving (
+            <span className="font-mono">:3001</span>) and Midnight DUST relay (
+            <span className="font-mono">:3002</span>) require running{' '}
+            <span className="font-mono">node scripts/dev.mjs</span> locally.
+          </div>
+        )}
+
         {activeTab === 'consensus' ? (
           <div className="grid gap-6 lg:grid-cols-12">
             <section className="space-y-6 rounded-2xl border border-slate-800 bg-[#0B1120] p-6 sm:p-8 lg:col-span-8">
@@ -576,7 +610,7 @@ export function MathTerminal({
 
                 <button
                   onClick={handleVerifyPairing}
-                  disabled={!samplePayload || tab1Busy}
+                  disabled={!samplePayload || !('proof' in samplePayload) || tab1Busy}
                   className="flex flex-col items-start rounded-xl border border-indigo-500/40 bg-indigo-950/30 p-4 text-left transition hover:border-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <span className="text-[10px] font-bold uppercase tracking-widest text-indigo-300">
@@ -748,7 +782,10 @@ export function MathTerminal({
                 <p className="mt-1 text-sm text-slate-400">
                   Prove off-chain that a hidden Ethereum address belongs to the anchored state root (
                   <code className="font-mono text-xs text-amber-300">
-                    {merkleRoot || 'loading...'}
+                    {merkleRoot ||
+                      (backendOffline
+                        ? 'offline on static GitHub Pages — run local relayer (:3002)'
+                        : 'loading...')}
                   </code>
                   ). Only an unlinkable nullifier reaches Midnight.
                 </p>

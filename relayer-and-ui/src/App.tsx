@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { CredentialFixtureItem, PublicLedgerSnapshot } from './types';
 import { CorporateLanding } from './components/CorporateLanding';
 import { MathTerminal } from './components/MathTerminal';
+import { fetchJsonSafe } from './lib/api';
 
 type PageRoute = 'home' | 'terminal';
 
@@ -32,29 +33,31 @@ export default function App() {
   const [ledgerState, setLedgerState] = useState<PublicLedgerSnapshot | null>(null);
   const [fixtures, setFixtures] = useState<CredentialFixtureItem[]>([]);
   const [merkleRoot, setMerkleRoot] = useState<string>('');
+  const [backendOffline, setBackendOffline] = useState<boolean>(false);
 
   const refreshLedger = async () => {
-    try {
-      const res = await fetch('/api/ledger/state');
-      if (res.ok) {
-        setLedgerState(await res.json());
-      }
-    } catch {
-      // ignore initial boot polling errors
+    const res = await fetchJsonSafe<PublicLedgerSnapshot>('/api/ledger/state');
+    if (res.ok && res.data) {
+      setLedgerState(res.data);
+      setBackendOffline(false);
+    } else if (res.isHtmlFallback || res.status === 0 || res.status === 404) {
+      setBackendOffline(true);
     }
   };
 
   useEffect(() => {
     void refreshLedger();
-    fetch('/api/credentials/fixtures')
-      .then((r) => r.json())
-      .then((data) => {
-        if (Array.isArray(data.fixtures)) {
-          setFixtures(data.fixtures);
-          setMerkleRoot(data.merkleRoot ?? '');
-        }
-      })
-      .catch(() => {});
+    void fetchJsonSafe<{ fixtures?: CredentialFixtureItem[]; merkleRoot?: string }>(
+      '/api/credentials/fixtures'
+    ).then((res) => {
+      if (res.ok && res.data && Array.isArray(res.data.fixtures)) {
+        setFixtures(res.data.fixtures);
+        setMerkleRoot(res.data.merkleRoot ?? '');
+        setBackendOffline(false);
+      } else if (res.isHtmlFallback || res.status === 0 || res.status === 404) {
+        setBackendOffline(true);
+      }
+    });
 
     const onPop = () => setRoute(routeFromLocation());
     window.addEventListener('popstate', onPop);
@@ -98,6 +101,7 @@ export default function App() {
         ledgerState={ledgerState}
         fixtures={fixtures}
         merkleRoot={merkleRoot}
+        backendOffline={backendOffline}
         laceStatus={laceStatus}
         onConnectLace={connectLace}
         onRefreshLedger={refreshLedger}
