@@ -5,11 +5,22 @@ import { MathTerminal } from './components/MathTerminal';
 
 type PageRoute = 'home' | 'terminal';
 
+const rawBaseUrl =
+  (import.meta as ImportMeta & { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/';
+const basePath = rawBaseUrl === '/' ? '' : rawBaseUrl.replace(/\/+$/, '');
+
 function routeFromLocation(): PageRoute {
   if (typeof window === 'undefined') return 'home';
   const path = window.location.pathname.toLowerCase();
+  const localPath =
+    basePath && path.startsWith(basePath.toLowerCase()) ? path.slice(basePath.length) : path;
   const hash = window.location.hash.toLowerCase();
-  if (path.startsWith('/terminal') || path.startsWith('/math') || hash === '#/terminal') {
+  if (
+    localPath.startsWith('/terminal') ||
+    localPath.startsWith('/math') ||
+    hash === '#/terminal' ||
+    hash === '#/math'
+  ) {
     return 'terminal';
   }
   return 'home';
@@ -47,11 +58,15 @@ export default function App() {
 
     const onPop = () => setRoute(routeFromLocation());
     window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
+    window.addEventListener('hashchange', onPop);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('hashchange', onPop);
+    };
   }, []);
 
   const navigateTo = (target: PageRoute) => {
-    const nextPath = target === 'terminal' ? '/terminal' : '/';
+    const nextPath = target === 'terminal' ? `${basePath}/terminal` : `${basePath}/`;
     if (window.location.pathname !== nextPath) {
       window.history.pushState({}, '', nextPath);
     }
